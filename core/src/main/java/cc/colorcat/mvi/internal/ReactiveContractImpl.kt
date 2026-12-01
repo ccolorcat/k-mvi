@@ -23,12 +23,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
@@ -175,9 +177,22 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
         onBufferOverflow = intentQueueConfig.onBufferOverflow,
     ).also { channel ->
         scopeJob.invokeOnCompletion {
+            closedNormally = true
             channel.close()
         }
     }
+
+    /**
+     * Marks that [intentsChannel] was closed as part of normal contract-scope shutdown.
+     *
+     * The zombie-contract check in the [snapshots] pipeline's `onCompletion` uses this flag
+     * (rather than only inferring from [scopeJob.isActive]) to distinguish a legitimate
+     * close-on-shutdown from a transformer that completed while the scope is still active.
+     * This makes the check robust against future additional `close()` call sites: any new
+     * shutdown path can set this flag to opt out of the false "zombie contract" report.
+     */
+    @Volatile
+    private var closedNormally = false
 
     /**
      * Shared flow of state snapshots produced by processing intents.
@@ -244,7 +259,9 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
             // Flow completion is only valid when the contract scope is also ending. While the
             // scope remains active it violates the transformer lifetime contract, so convert it
             // to a fatal failure; the downstream catch closes the entry queue before reporting it.
-            if (cause == null && scopeJob.isActive) {
+            // closedNormally distinguishes a legitimate scope-shutdown close from a transformer
+            // that merely completed early (the zombie case).
+            if (cause == null && !closedNormally && scopeJob.isActive) {
                 throw IllegalStateException(
                     "IntentTransformer completed while the contract scope is still active. " +
                         "A transformer must keep its PartialChange flow open for the contract " +
@@ -319,7 +336,13 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * explicit acknowledgement, or use a durable queue when it must survive lifecycle gaps or process
      * death.
      */
-    override val eventFlow: Flow<E> = snapshots.mapNotNull { it.event }
+    override val eventFlow: Flow<E> = snapshots
+        .mapNotNull { snap -> snap.event?.let { snap.frameId to it } }
+        // Two consecutive emissions with the same frameId are the same frame re-emitted, so
+        // drop the duplicate. A new frame re-attaching an equal event has a new frameId and is
+        // delivered again — only same-frame re-delivery is suppressed.
+        .distinctUntilChanged { old, new -> old.first == new.first }
+        .map { it.second }
         .shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000), 0)
 
     /**
@@ -335,6 +358,12 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * Update [intentQueueConfig] in [KMvi.configure] or per-contract if your app dispatches intents
      * faster than they can be consumed (e.g. rapid scroll events in a low-latency list).
      *
+     * **Post-submission loss window**: [DispatchResult.Submitted] means the intent entered
+     * [intentsChannel]. It may still be dropped without processing if, after submission but
+     * before consumption, the pipeline fails fatally (the `catch` block cancels the queue) or
+     * the contract scope completes. This is inherent to a buffered, non-blocking mailbox:
+     * treat `Submitted` as "accepted for processing", never as a processing guarantee.
+     *
      * @param intent The user intent to process.
      */
     override fun dispatch(intent: I): DispatchResult {
@@ -346,7 +375,14 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
         val result = intentsChannel.trySend(intent)
         return when {
             result.isSuccess -> DispatchResult.Submitted
-            !scopeJob.isActive || result.isClosed -> {
+
+            // Closed-class failure: either the channel reports closed, or the failure cause is a
+            // ClosedSendChannelException. The latter catches the window where close() has run but
+            // isClosed has not yet propagated, so a shutting-down contract is not misreported as
+            // "queue full". Scope-inactive is folded in here too — the contract is unavailable.
+            result.isClosed ||
+                result.exceptionOrNull() is ClosedSendChannelException ||
+                !scopeJob.isActive -> {
                 logger.w(TAG, result.exceptionOrNull()) {
                     "Contract unavailable, intent discarded: ${intent.diagnosticName}"
                 }

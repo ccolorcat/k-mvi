@@ -674,6 +674,81 @@ class ReactiveContractImplTest {
         }
     }
 
+    @Test
+    fun `same-frame event re-emitted by misbehaving apply is delivered exactly once`() =
+        runBlocking {
+            // A PartialChange that violates the purity contract by returning the SAME
+            // event-carrying snapshot instance repeatedly. Because every re-emission is the
+            // same frame (same frameId), eventFlow must deliver the event only once. Uses a
+            // real dispatcher scope (testScope) so the Default-dispatched pipeline runs in
+            // real time — runTest's virtual clock would skip the collection window.
+            val eventFrame: Mvi.Snapshot<TestState, TestEvent> =
+                Mvi.Snapshot(TestState(), TestEvent.Updated)
+            val contract = CoreReactiveContract(
+                scope = testScope,
+                initState = TestState(),
+                intentQueueConfig = IntentQueueConfig(capacity = 64),
+                errorHandler = FatalErrorHandler.Rethrow,
+                transformer = IntentTransformer<TestIntent, TestState, TestEvent> { intentFlow ->
+                    flow {
+                        intentFlow.collect {
+                            // Emit a PartialChange whose apply always returns the identical frame.
+                            emit(Mvi.PartialChange<TestState, TestEvent> { eventFrame })
+                        }
+                    }
+                },
+            )
+
+            val received = mutableListOf<TestEvent>()
+            // Establish the WhileSubscribed upstream subscription BEFORE dispatching, then keep
+            // collecting for a bounded real-time window to catch any duplicate deliveries.
+            val collector = launch { contract.eventFlow.collect { received.add(it) } }
+            try {
+                delay(100) // let the collector subscribe
+                repeat(3) { contract.dispatch(TestIntent.Increment) }
+                delay(500) // real-time window for duplicates to (incorrectly) arrive
+
+                assertEquals(
+                    "same frame re-emitted must not re-deliver its event",
+                    1,
+                    received.size,
+                )
+            } finally {
+                collector.cancel()
+            }
+        }
+
+    @Test
+    fun `dispatch to closing contract returns Unavailable not Full`() = runBlocking {
+        // After the scope is cancelled, dispatch must report Unavailable (the contract is gone),
+        // not Full (transient backpressure) — and must not crash. This exercises the
+        // ClosedSendChannelException / isClosed branch ordering in dispatch().
+        val contractScope = CoroutineScope(SupervisorJob())
+        val contract = CoreReactiveContract(
+            scope = contractScope,
+            initState = TestState(),
+            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            errorHandler = FatalErrorHandler.Rethrow,
+            transformer = strategyTransformer(
+                handleStrategy = HandleStrategy.SEQUENTIAL,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    Mvi.PartialChange<TestState, TestEvent> { it.updateState { copy(count = count + 1) } }
+                        .asSingleFlow()
+                },
+                retryPolicy = { _, _, _ -> false },
+            ),
+        )
+
+        contractScope.cancel()
+        // Allow the close-on-completion path to run.
+        delay(50)
+
+        val result = contract.dispatch(TestIntent.Increment)
+        assertEquals(DispatchResult.Unavailable, result)
+    }
+
     // --- StrategyReactiveContract ---
 
     @Test

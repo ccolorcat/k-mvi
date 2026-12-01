@@ -14,11 +14,27 @@ package cc.colorcat.mvi
  *
  * In either case, the contract remains unavailable and later dispatches return
  * [DispatchResult.Unavailable].
+ *
+ * ## Execution Thread
+ *
+ * [handle] is invoked inside the contract pipeline's `catch` operator, which runs on
+ * [kotlinx.coroutines.Dispatchers.Default] (the pipeline is `flowOn(Default)`, and `catch`
+ * sits upstream of it). Do **not** perform UI work directly here; switch to the main
+ * dispatcher first if needed:
+ *
+ * ```kotlin
+ * errorHandler = FatalErrorHandler { error ->
+ *     crashlytics.recordException(error)   // safe: background work
+ *     // Toast.makeText(context, ...)     // WRONG: crashes on the Default dispatcher
+ * }
+ * ```
  */
 fun interface FatalErrorHandler {
     /**
      * Handles the terminal [error]. Returning suppresses exception propagation; throwing exposes
      * the original or a replacement exception. Neither choice resumes contract processing.
+     *
+     * Invoked on [kotlinx.coroutines.Dispatchers.Default] — see the interface KDoc.
      */
     fun handle(error: Throwable)
 

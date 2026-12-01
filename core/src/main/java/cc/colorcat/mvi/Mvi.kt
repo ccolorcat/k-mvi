@@ -347,6 +347,21 @@ object Mvi {
         val state: S,
         val event: E? = null,
     ) {
+        /**
+         * A monotonically increasing identifier that is unique per frame.
+         *
+         * Assigned once at construction and intentionally **excluded** from the data-class
+         * `equals`/`hashCode`/`copy` (it is not a constructor property), so it never changes
+         * snapshot equality or state semantics. The framework uses it to detect when two
+         * consecutive snapshots are actually the *same* frame re-emitted — which lets
+         * [Contract.eventFlow] deliver an event exactly once even if a misbehaving
+         * [PartialChange.apply] returns the same event-carrying frame repeatedly.
+         *
+         * Because every frame gets a fresh id, two consecutive snapshots carrying the *same*
+         * [frameId] are by definition the same frame; a new frame (even one re-attaching an
+         * equal event) always has a new id and is delivered again.
+         */
+        val frameId: Long = nextFrameId()
 
         /**
          * Creates a new snapshot with an updated state.
@@ -427,4 +442,15 @@ object Mvi {
             return copy(state = state.transform(), event = event)
         }
     }
+
+    /**
+     * Backing counter for [Snapshot.frameId]. Snapshots may be created on any thread
+     * (the pipeline accumulates them on `Dispatchers.Default`), so the counter is atomic.
+     */
+    private val frameIdCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
+     * Returns the next unique frame identifier. Internal to the framework.
+     */
+    internal fun nextFrameId(): Long = frameIdCounter.getAndIncrement()
 }
