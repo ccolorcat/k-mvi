@@ -80,6 +80,12 @@ import cc.colorcat.mvi.internal.StrategyReactiveContract
  * @param initState The initial state of the contract
  * @param intentQueueConfig The dispatch entry queue configuration. Defaults to global config
  *                          [KMvi.intentQueueConfig]
+ * @param snapshotBufferCapacity Snapshot buffer capacity. Defaults to global config
+ *                               [KMvi.snapshotBufferCapacity]
+ * @param eventBufferCapacity Event delivery channel capacity. Defaults to global config
+ *                            [KMvi.eventBufferCapacity]
+ * @param eventStopTimeoutMillis eventFlow stop timeout. Defaults to global config
+ *                               [KMvi.eventStopTimeoutMillis]
  * @param errorHandler Handles terminal pipeline failures after the intent queue is cancelled. Returning
  *                     suppresses exception propagation but does not recover the contract; throwing
  *                     propagates the failure. Defaults to global config [KMvi.errorHandler]
@@ -94,6 +100,9 @@ import cc.colorcat.mvi.internal.StrategyReactiveContract
 fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
     initState: S,
     intentQueueConfig: IntentQueueConfig = KMvi.intentQueueConfig,
+    snapshotBufferCapacity: Int = KMvi.snapshotBufferCapacity,
+    eventBufferCapacity: Int = KMvi.eventBufferCapacity,
+    eventStopTimeoutMillis: Long = KMvi.eventStopTimeoutMillis,
     errorHandler: FatalErrorHandler = KMvi.errorHandler,
     transformer: IntentTransformer<I, S, E>,
 ): Lazy<ReactiveContract<I, S, E>> {
@@ -102,6 +111,9 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
             scope = viewModelScope,
             initState = initState,
             intentQueueConfig = intentQueueConfig,
+            snapshotBufferCapacity = snapshotBufferCapacity,
+            eventBufferCapacity = eventBufferCapacity,
+            eventStopTimeoutMillis = eventStopTimeoutMillis,
             errorHandler = errorHandler,
             transformer = transformer,
         )
@@ -171,6 +183,12 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
  * @param initState The initial state of the contract
  * @param intentQueueConfig The dispatch entry queue configuration. Defaults to global config
  *                          [KMvi.intentQueueConfig]
+ * @param snapshotBufferCapacity Snapshot buffer capacity. Defaults to global config
+ *                               [KMvi.snapshotBufferCapacity]
+ * @param eventBufferCapacity Event delivery channel capacity. Defaults to global config
+ *                            [KMvi.eventBufferCapacity]
+ * @param eventStopTimeoutMillis eventFlow stop timeout. Defaults to global config
+ *                               [KMvi.eventStopTimeoutMillis]
  * @param retryPolicy Per-intent policy for exceptions thrown while a returned handler Flow is
  *                    collected. It does not cover synchronous exceptions thrown before
  *                    [IntentHandler.handle] returns. Defaults to global config [KMvi.retryPolicy].
@@ -198,6 +216,9 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
 fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
     initState: S,
     intentQueueConfig: IntentQueueConfig = KMvi.intentQueueConfig,
+    snapshotBufferCapacity: Int = KMvi.snapshotBufferCapacity,
+    eventBufferCapacity: Int = KMvi.eventBufferCapacity,
+    eventStopTimeoutMillis: Long = KMvi.eventStopTimeoutMillis,
     retryPolicy: RetryPolicy<I> = KMvi.retryPolicy,
     errorHandler: FatalErrorHandler = KMvi.errorHandler,
     handleStrategy: HandleStrategy = KMvi.handleStrategy,
@@ -211,6 +232,9 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
             scope = viewModelScope,
             initState = initState,
             intentQueueConfig = intentQueueConfig,
+            snapshotBufferCapacity = snapshotBufferCapacity,
+            eventBufferCapacity = eventBufferCapacity,
+            eventStopTimeoutMillis = eventStopTimeoutMillis,
             retryPolicy = retryPolicy,
             errorHandler = errorHandler,
             handleStrategy = handleStrategy,

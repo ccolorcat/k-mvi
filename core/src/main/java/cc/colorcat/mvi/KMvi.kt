@@ -159,6 +159,30 @@ object KMvi {
         get() = config.hybridStrategyConfig
 
     /**
+     * The global snapshot buffer capacity: the size of the fused `flowOn + buffer` channel that
+     * hands snapshots from the [kotlinx.coroutines.Dispatchers.Default] processing coroutine to
+     * the shared state flow. On overflow the oldest snapshot is dropped (state is conflatable).
+     */
+    internal val snapshotBufferCapacity: Int
+        get() = config.snapshotBufferCapacity
+
+    /**
+     * The global event channel capacity: the size of the dedicated event delivery queue.
+     * Events produced while no collector is active are retained here (up to capacity); on
+     * overflow the oldest event is dropped.
+     */
+    internal val eventBufferCapacity: Int
+        get() = config.eventBufferCapacity
+
+    /**
+     * The global [kotlinx.coroutines.flow.SharingStarted.WhileSubscribed] stop timeout for
+     * [ReactiveContract.eventFlow], keeping the event channel's upstream warm during brief
+     * collector absences.
+     */
+    internal val eventStopTimeoutMillis: Long
+        get() = config.eventStopTimeoutMillis
+
+    /**
      * Configures the global K-MVI framework settings.
      *
      * This should be called once during application initialization, typically in
@@ -238,6 +262,16 @@ object KMvi {
      *                        unavailable; throwing propagates the original or a replacement error.
      *                        Default: [FatalErrorHandler.Rethrow]
      * @property logger The logger instance. Default: Logger with WARN level
+     * @property snapshotBufferCapacity Capacity of the fused snapshot buffer between the Default
+     *                                  processing coroutine and the shared state flow. On overflow the
+     *                                  oldest snapshot is dropped. Must be positive. Default: 64
+     * @property eventBufferCapacity Capacity of the dedicated event delivery channel. Events
+     *                                produced while no collector is active are retained here up to
+     *                                this capacity; on overflow the oldest event is dropped.
+     *                                Must be positive. Default: 64
+     * @property eventStopTimeoutMillis [kotlinx.coroutines.flow.SharingStarted.WhileSubscribed] stop
+     *                                  timeout for event collection. Must be non-negative.
+     *                                  Default: 5000 ms
      *
      * @see HandleStrategy
      * @see HybridStrategyConfig
@@ -251,13 +285,39 @@ object KMvi {
         val retryPolicy: RetryPolicy<Mvi.Intent> = RetryPolicy { _, _, _ -> false },
         val errorHandler: FatalErrorHandler = FatalErrorHandler.Rethrow,
         val logger: Logger = Logger(),
+        val snapshotBufferCapacity: Int = DEFAULT_SNAPSHOT_BUFFER_CAPACITY,
+        val eventBufferCapacity: Int = DEFAULT_EVENT_BUFFER_CAPACITY,
+        val eventStopTimeoutMillis: Long = DEFAULT_EVENT_STOP_TIMEOUT_MILLIS,
     ) {
+        init {
+            require(snapshotBufferCapacity > 0) {
+                "snapshotBufferCapacity must be positive, was $snapshotBufferCapacity"
+            }
+            require(eventBufferCapacity > 0) {
+                "eventBufferCapacity must be positive, was $eventBufferCapacity"
+            }
+            require(eventStopTimeoutMillis >= 0L) {
+                "eventStopTimeoutMillis must be non-negative, was $eventStopTimeoutMillis"
+            }
+        }
+
         override fun toString(): String {
             return "Configuration(" +
                 "intentQueueConfig=$intentQueueConfig, " +
                 "handleStrategy=$handleStrategy, " +
                 "hybridStrategyConfig=$hybridStrategyConfig" +
                 ")"
+        }
+
+        companion object {
+            /** Default capacity of the fused snapshot buffer (state delivery). */
+            const val DEFAULT_SNAPSHOT_BUFFER_CAPACITY: Int = 64
+
+            /** Default capacity of the dedicated event delivery channel. */
+            const val DEFAULT_EVENT_BUFFER_CAPACITY: Int = 64
+
+            /** Default [kotlinx.coroutines.flow.SharingStarted.WhileSubscribed] stop timeout for eventFlow. */
+            const val DEFAULT_EVENT_STOP_TIMEOUT_MILLIS: Long = 5_000L
         }
     }
 }

@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -619,12 +621,13 @@ class ReactiveContractImplTest {
     }
 
     @Test
-    fun `eventFlow drops oldest events when snapshot buffer is congested`() = runBlocking {
+    fun `eventFlow drops oldest events when the event channel is congested`() = runBlocking {
         val totalEvents = 500
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
             intentQueueConfig = IntentQueueConfig(capacity = 64),
+            eventBufferCapacity = 8,
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -648,7 +651,11 @@ class ReactiveContractImplTest {
         )
         val received = mutableListOf<Int>()
 
+        // Start collecting only AFTER a slow collector gate so that events accumulate in the
+        // event channel first, then drain slower than production.
+        val collectorStarted = CompletableDeferred<Unit>()
         val collector = launch {
+            collectorStarted.complete(Unit)
             contract.eventFlow.collect { event ->
                 received += (event as TestEvent.Message).text.toInt()
                 delay(2)
@@ -665,12 +672,127 @@ class ReactiveContractImplTest {
 
             assertTrue("collector should receive at least one event", received.isNotEmpty())
             assertTrue(
-                "slow event collector should miss some events when snapshot buffer drops oldest; " +
+                "slow event collector should miss some events when the event channel drops oldest; " +
                     "received ${received.size} of $totalEvents",
                 received.size < totalEvents,
             )
         } finally {
             collector.cancel()
+        }
+    }
+
+    @Test
+    fun `eventFlow retains events produced before the first collector subscribes`() = runBlocking {
+        // Events are split into the dedicated event channel BEFORE the snapshot buffer, so
+        // events produced with no collector active are retained (up to capacity) and delivered
+        // when the next collector arrives — instead of being lost immediately.
+        val contract = CoreReactiveContract(
+            scope = testScope,
+            initState = TestState(),
+            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            errorHandler = FatalErrorHandler.Rethrow,
+            transformer = strategyTransformer(
+                handleStrategy = HandleStrategy.CONCURRENT,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    Mvi.PartialChange<TestState, TestEvent> {
+                        it.updateWith(TestEvent.Updated) { copy(count = count + 1) }
+                    }.asSingleFlow()
+                },
+                retryPolicy = { _, _, _ -> false },
+            ),
+        )
+
+        try {
+            // Dispatch BEFORE any eventFlow collector exists, and wait until the pipeline has
+            // applied the change (so the event has been split into the event channel).
+            assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.Increment))
+            withTimeout(5_000) { contract.stateFlow.first { it.count == 1 } }
+
+            // The event was retained by the channel and is delivered to the late collector.
+            val event = withTimeout(5_000) { contract.eventFlow.first() }
+            assertTrue(event is TestEvent.Updated)
+        } finally {
+            testScope.launch { contract.eventFlow.collect { } }
+        }
+    }
+
+    @Test
+    fun `event channel overflow drops the oldest retained event`() = runBlocking {
+        // Capacity 2: with no collector subscribed, only the newest 2 events are retained.
+        val contract = CoreReactiveContract(
+            scope = testScope,
+            initState = TestState(),
+            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            eventBufferCapacity = 2,
+            errorHandler = FatalErrorHandler.Rethrow,
+            transformer = strategyTransformer(
+                handleStrategy = HandleStrategy.CONCURRENT,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    flow {
+                        emit(Mvi.PartialChange<TestState, TestEvent> { it.updateWith(TestEvent.Message("first")) { copy(count = count + 1) } })
+                        emit(Mvi.PartialChange<TestState, TestEvent> { it.updateWith(TestEvent.Message("second")) { copy(count = count + 1) } })
+                        emit(Mvi.PartialChange<TestState, TestEvent> { it.updateWith(TestEvent.Message("third")) { copy(count = count + 1) } })
+                    }
+                },
+                retryPolicy = { _, _, _ -> false },
+            ),
+        )
+
+        try {
+            contract.dispatch(TestIntent.Increment)
+            withTimeout(5_000) { contract.stateFlow.first { it.count == 3 } }
+
+            // DROP_OLDEST with capacity 2: "third" displaced "first"; a late collector sees
+            // the newest retained events, not the oldest ones.
+            val events = mutableListOf<String>()
+            withTimeout(5_000) {
+                contract.eventFlow.take(2).collect { events += (it as TestEvent.Message).text }
+            }
+            assertEquals(listOf("second", "third"), events)
+        } finally {
+            testScope.launch { contract.eventFlow.collect { } }
+        }
+    }
+
+    @Test
+    fun `fatal pipeline failure closes the event channel and rejects further dispatch`() = runBlocking {
+        val fatal = CompletableDeferred<Throwable>()
+        val contractScope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
+        val contract = CoreReactiveContract(
+            scope = contractScope,
+            initState = TestState(),
+            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            errorHandler = recordingFatalHandler(fatal),
+            transformer = strategyTransformer(
+                handleStrategy = HandleStrategy.SEQUENTIAL,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    flow {
+                        emit(Mvi.PartialChange<TestState, TestEvent> { it.updateWith(TestEvent.Updated) { copy(count = count + 1) } })
+                        throw IllegalStateException("boom")
+                    }
+                },
+                retryPolicy = { _, _, _ -> false },
+            ),
+        )
+
+        try {
+            contract.dispatch(TestIntent.Increment)
+            val fatalError = withTimeout(1_000) { fatal.await() }
+            assertTrue(fatalError is IllegalStateException)
+            // Both queues are terminal after the fatal path: dispatch is rejected, and events
+            // still queued at the moment of failure are not guaranteed to be delivered (the
+            // event channel is cancelled alongside the intent queue).
+            assertEquals(DispatchResult.Unavailable, contract.dispatch(TestIntent.Increment))
+            withTimeout(5_000) { contract.stateFlow.first { it.count == 1 } }
+            Unit
+        } finally {
+            contractScope.cancel()
         }
     }
 

@@ -14,6 +14,13 @@ package cc.colorcat.mvi
  *
  * In either case, the contract remains unavailable and later dispatches return
  * [DispatchResult.Unavailable].
+ *
+ * ## Execution thread
+ *
+ * [handle] is invoked from the contract's processing pipeline on
+ * [kotlinx.coroutines.Dispatchers.Default]. Implementations that must touch the UI
+ * (dialogs, navigation, toasts) are responsible for switching context themselves, e.g.
+ * `withContext(Dispatchers.Main)`.
  */
 fun interface FatalErrorHandler {
     /**

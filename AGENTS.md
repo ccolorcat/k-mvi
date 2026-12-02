@@ -54,15 +54,19 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
   → IntentHandler.handle(intent): Flow<PartialChange>
   → retryWhen (RetryPolicy, per handler Flow)
   → scan(PartialChange::apply) → Snapshot
-  → catch { errorHandler.handle(cause) }
+  → onEach { event → eventChannel }  ┄ events split out BEFORE the snapshot buffer
+  → catch { errorHandler.handle(cause) }  ┄ cancels intentsChannel + eventChannel
   → flowOn(Default) + buffer(64, DROP_OLDEST)  ┄ fused into one channel
   → shareIn(Lazily, replay=0)
       ├→ stateFlow via stateIn(Eagerly)
-      └→ eventFlow via shareIn(WhileSubscribed, replay=0)
+      └→ eventChannel(64, DROP_OLDEST) → receiveAsFlow
+          → shareIn(WhileSubscribed(5000), replay=0) → eventFlow
 ```
 
 - **intentsChannel**: dispatch entry, default `IntentQueueConfig(capacity=256, SUSPEND)`
-- **snapshot buffer**: fused `flowOn+buffer(64, DROP_OLDEST)` — stale snapshots with their events discarded if downstream slow
+- **snapshot buffer**: fused `flowOn+buffer(64, DROP_OLDEST)` — state only; stale snapshots discarded if downstream slow
+- **eventChannel**: dedicated event delivery queue (`eventBufferCapacity=64`, DROP_OLDEST) — decoupled from the snapshot buffer; events produced with no collector active are retained (up to capacity) and delivered to the next collector; an event may be observed **before** its paired state reaches `stateFlow`
+- **config**: `snapshotBufferCapacity` / `eventBufferCapacity` / `eventStopTimeoutMillis` in `KMvi.Configuration` (also overridable per contract via `contract(...)`)
 - **startup**: eager `stateFlow` is the permanent subscriber that starts lazy snapshot sharing during construction
 - `PartialChange.apply()` runs inside `scan` on `Dispatchers.Default` — **must be pure, non-throwing, no I/O**; exceptions are developer errors routed through `FatalErrorHandler` after the queue closes
 
@@ -85,8 +89,8 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 
 - `PartialChange.apply` exceptions: routed through `FatalErrorHandler` after the queue closes; **not** retried by `RetryPolicy`
 - `CancellationException` escaping a handler while the contract scope is active bypasses `RetryPolicy` and is fatal; convert expected timeouts inside the handler (for example with `withTimeoutOrNull`)
-- `FatalErrorHandler` may return to suppress exception propagation or throw to propagate it; either way, the contract remains terminal and later `dispatch()` returns `Unavailable`
-- `eventFlow` is `SharedFlow` with **no replay** — start collecting before dispatching
+- `FatalErrorHandler` may return to suppress exception propagation or throw to propagate it; either way, the contract remains terminal and later `dispatch()` returns `Unavailable`. It runs on `Dispatchers.Default` — switch to Main explicitly for UI work
+- `eventFlow` is best-effort: no replay, bounded retention (`eventBufferCapacity`, DROP_OLDEST beyond it); fatal failure cancels the event channel with any undelivered events. An event may arrive **before** its paired state — don't rely on `stateFlow.value` inside an event collector
 - `Snapshot.updateState` **clears the event** — use `updateWith(event) { copy(...) }` to set both
 - `Snapshot.withEvent(event).updateState { ... }` **drops the event** — the `updateState` clears it
 - Intent markers are **mutually exclusive**; implementing both → routed to fallback group with one-time warning
@@ -114,6 +118,7 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 | `IntentHandlerScope` | DSL for `register<MyIntent> { ... }` |
 | `IntentTransformer<I,S,E>` | `fun interface`; `Flow<I>` → `Flow<PartialChange>` |
 | `KMvi` | Global config singleton; `KMvi.configure { copy(...) }` |
+| `retryWithBackoff` | `suspend fun` helper for in-handler retry of the fallible source (non-idempotent reducers); guarantees each PartialChange is emitted once |
 | `HandleStrategy` | `CONCURRENT`, `SEQUENTIAL`, `HYBRID` |
 | `HybridStrategyConfig` | `groupChannelCapacity`, `groupCountWarningThreshold` |
 | `GroupTagSelector<I>` | `fun interface`; default `byClass()` |

@@ -5,6 +5,8 @@ import cc.colorcat.mvi.internal.diagnosticName
 import cc.colorcat.mvi.internal.i
 import cc.colorcat.mvi.internal.logger
 import cc.colorcat.mvi.internal.w
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
@@ -407,4 +409,64 @@ value class IntentHandlerScope<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event>(
     fun unregister(intentType: Class<out I>) {
         registry.unregister(intentType)
     }
+}
+
+/**
+ * Retries [block] with exponential backoff until it succeeds or exhausts [maxAttempts].
+ *
+ * This is the recommended way to retry **inside** a handler Flow, wrapping only the fallible
+ * source (network call, database read, etc.):
+ *
+ * ```kotlin
+ * register<Intent.Refresh> { intent ->
+ *     flow {
+ *         emit(Mvi.PartialChange { it.updateState { copy(loading = true) } })
+ *         val data = retryWithBackoff { repository.refresh(intent.id) }
+ *         emit(Mvi.PartialChange { it.updateState { copy(loading = false, data = data) } })
+ *     }
+ * }
+ * ```
+ *
+ * Retrying here — before the [Mvi.PartialChange] is emitted — guarantees each change is applied
+ * exactly once, unlike the framework-level [RetryPolicy], which replays the whole handler Flow
+ * and therefore re-applies changes emitted before the failure. Use this pattern whenever your
+ * reducers are not idempotent.
+ *
+ * ## Cancellation
+ *
+ * [CancellationException] is never retried and always propagates. Expected per-intent timeouts
+ * should be converted *inside* [block] (e.g. with [kotlinx.coroutines.withTimeoutOrNull]) — a
+ * [CancellationException] escaping a handler Flow while the contract scope is active is fatal
+ * by design.
+ *
+ * @param maxAttempts Maximum number of invocations of [block], including the first. Must be >= 1.
+ * @param initialDelayMillis Delay before the second attempt; doubles on each subsequent retry.
+ * @param factor Multiplier applied to the delay after each failed attempt. Must be >= 1.
+ * @param shouldRetry Invoked with the caught [Throwable] of a failed attempt; return `false` to
+ *   fail fast (rethrows it). Not invoked for [CancellationException], which always propagates.
+ * @param block The fallible operation to retry.
+ * @throws Throwable The last failure when [maxAttempts] is exhausted or when [shouldRetry]
+ *   rejects the failure.
+ */
+suspend fun <T> retryWithBackoff(
+    maxAttempts: Int = 3,
+    initialDelayMillis: Long = 100,
+    factor: Double = 2.0,
+    shouldRetry: (Throwable) -> Boolean = { true },
+    block: suspend () -> T,
+): T {
+    require(maxAttempts >= 1) { "maxAttempts must be >= 1, was $maxAttempts" }
+    require(factor >= 1.0) { "factor must be >= 1.0, was $factor" }
+    require(initialDelayMillis >= 0) { "initialDelayMillis must be non-negative, was $initialDelayMillis" }
+    var delayMillis = initialDelayMillis
+    repeat(maxAttempts - 1) {
+        try {
+            return block()
+        } catch (t: Throwable) {
+            if (t is CancellationException || !shouldRetry(t)) throw t
+        }
+        delay(delayMillis)
+        delayMillis = (delayMillis * factor).toLong()
+    }
+    return block()
 }

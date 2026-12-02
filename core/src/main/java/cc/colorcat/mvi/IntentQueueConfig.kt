@@ -23,6 +23,12 @@ import kotlinx.coroutines.channels.Channel
  *                    [Channel.RENDEZVOUS], or any positive Int including [Channel.UNLIMITED]. When
  *                    using [Channel.CONFLATED], only the latest pending intent is retained, so an
  *                    older pending intent may never be processed.
+ *
+ * With [Channel.RENDEZVOUS], note the **startup window**: the pipeline's consumer is started
+ * lazily by the contract's eager state subscriber, so on a contract scope whose dispatcher is
+ * not immediate, [ReactiveContract.dispatch] calls issued between construction and the start of
+ * that subscription return [cc.colorcat.mvi.DispatchResult.Full] (no consumer ready yet). The
+ * `Main.immediate` viewModelScope used by the `contract(...)` factory is unaffected.
  * @property onBufferOverflow The overflow policy used when the queue has no free capacity. It must
  *                            be [BufferOverflow.SUSPEND] when [capacity] is [Channel.CONFLATED];
  *                            other combinations are rejected during construction.
