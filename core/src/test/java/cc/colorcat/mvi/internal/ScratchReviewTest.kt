@@ -6,6 +6,7 @@ import cc.colorcat.mvi.GroupTagSelector
 import cc.colorcat.mvi.HandleStrategy
 import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.IntentHandler
+import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.IntentQueueConfig
 import cc.colorcat.mvi.IntentTransformer
 import cc.colorcat.mvi.KMvi
@@ -82,7 +83,7 @@ class ScratchReviewTest {
         val contract = CoreReactiveContract<I, S, E>(
             scope = scope,
             initState = S(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler { error ->
                 fatal.complete(error)
                 throw error
@@ -114,7 +115,7 @@ class ScratchReviewTest {
         val contract = CoreReactiveContract<I, S, E>(
             scope = scope,
             initState = S(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,

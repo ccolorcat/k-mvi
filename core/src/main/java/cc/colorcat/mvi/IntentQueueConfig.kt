@@ -7,7 +7,8 @@ import kotlinx.coroutines.channels.Channel
 /**
  * Configuration for a contract's dispatch entry queue.
  *
- * The queue is the first buffer that receives [Mvi.Intent] values from [ReactiveContract.dispatch].
+ * This type is normally supplied through [ContractConfig.intentQueue]. The queue is the first
+ * buffer that receives [Mvi.Intent] values from [ReactiveContract.dispatch].
  * It is implemented with a [Channel] internally, but this type keeps the public API focused on
  * intent-queue behavior instead of exposing channel construction.
  *

@@ -4,6 +4,7 @@ import cc.colorcat.mvi.GroupTagSelector
 import cc.colorcat.mvi.HandleStrategy
 import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.IntentHandler
+import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.IntentQueueConfig
 import cc.colorcat.mvi.strategyTransformer
 import cc.colorcat.mvi.KMvi
@@ -69,7 +70,7 @@ class IntentTransformersTest {
     fun setUp() {
         KMvi.configure {
             copy(
-                intentQueueConfig = IntentQueueConfig(capacity = 64),
+                contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 logger = Logger { _, _, _, _ -> },
             )
         }

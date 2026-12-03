@@ -883,10 +883,34 @@ class MyApplication : Application() {
 - `SEQUENTIAL`：所有 Intent 逐个顺序处理
 - `HYBRID`：基于 Intent 标记和分组，混合并发与顺序
 
-#### IntentQueueConfig
+#### ContractConfig
 
-`intentQueueConfig` 配置每个 contract 的分发入口队列。默认值为
-`IntentQueueConfig(capacity = 256, onBufferOverflow = BufferOverflow.SUSPEND)`。
+`contractConfig` 聚合每个 contract 的构造期配置。默认值为：
+
+```kotlin
+ContractConfig(
+    intentQueue = IntentQueueConfig(
+        capacity = 256,
+        onBufferOverflow = BufferOverflow.SUSPEND,
+    ),
+    snapshotBufferCapacity = 64,
+    eventBufferCapacity = 16,
+)
+```
+
+- `intentQueue` 配置分发入口队列。
+- `snapshotBufferCapacity` 控制状态累加与共享 state/event 流之间的 snapshot buffer 容量，
+  溢出策略固定为 `DROP_OLDEST`。
+- `eventBufferCapacity` 控制事件从 snapshot 提取后的 event-only buffer 容量，溢出策略固定为
+  `DROP_OLDEST`。较小的值可以限制慢 collector 恢复后可能收到的陈旧 UI effect 数量。
+
+`snapshotBufferCapacity` 和 `eventBufferCapacity` 必须为正数。可通过
+`KMvi.configure { copy(contractConfig = ...) }` 全局配置，也可通过 contract 的
+`contractConfig` 参数单独覆盖。
+
+##### IntentQueueConfig
+
+`ContractConfig.intentQueue` 配置每个 contract 的分发入口队列。
 `dispatch(intent)` 是非阻塞的，返回 `DispatchResult`。
 
 允许的容量值包括 `Channel.BUFFERED`、`Channel.CONFLATED`、`Channel.RENDEZVOUS` 以及任何正数 `Int`（包括 `Channel.UNLIMITED`）。对于大多数业务 Intent，推荐使用默认的 `BufferOverflow.SUSPEND`，因为它给出最清晰的结果语义：

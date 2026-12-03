@@ -58,7 +58,7 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
   → flowOn(Default) + buffer(64, DROP_OLDEST)  ┄ fused into one channel
   → shareIn(Lazily, replay=0)
       ├→ stateFlow via stateIn(Eagerly)
-      └→ eventFlow via buffer(64, DROP_OLDEST)
+      └→ eventFlow via buffer(16, DROP_OLDEST)
            + shareIn(WhileSubscribed(5s), replay=0)
 ```
 
@@ -110,7 +110,8 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 | `Contract<S,E>` | Read-only: `stateFlow`, `eventFlow` |
 | `ReactiveContract<I,S,E>` | Mutable: adds `dispatch(intent): DispatchResult` |
 | `DispatchResult` | `Submitted` / `Unavailable` / `Full` |
-| `IntentQueueConfig` | capacity (default 256) + `onBufferOverflow` (default SUSPEND) |
+| `ContractConfig` | per-contract `intentQueue`, `snapshotBufferCapacity` (default 64), `eventBufferCapacity` (default 16) |
+| `IntentQueueConfig` | Nested dispatch queue config: capacity (default 256) + `onBufferOverflow` (default SUSPEND) |
 | `IntentHandler<I,S,E>` | `fun interface`; `handle(intent): Flow<PartialChange>` |
 | `IntentHandlerScope` | DSL for `register<MyIntent> { ... }` |
 | `IntentTransformer<I,S,E>` | `fun interface`; `Flow<I>` → `Flow<PartialChange>` |
@@ -132,7 +133,8 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 | `Contracts.kt` | `Contract`, `ReactiveContract`, `asContract()`, `DispatchResult` |
 | `KMvi.kt` | Global config, `RetryPolicy`, `Configuration` data class |
 | `HandleStrategies.kt` | `HandleStrategy` enum, `HybridStrategyConfig`, `GroupTagSelector` |
-| `IntentQueueConfig.kt` | Dispatch queue config |
+| `ContractConfig.kt` | Contract-level queue and buffer config |
+| `IntentQueueConfig.kt` | Dispatch queue config nested in `ContractConfig` |
 | `IntentHandlers.kt` | `IntentHandler`, `IntentHandlerRegistry`, `IntentHandlerScope` |
 | `IntentTransformers.kt` | `IntentTransformer`, strategy routing, marker classification |
 | `MviViewModels.kt` | `ViewModel.contract(...)` — two APIs (transformer + handler) |

@@ -1,5 +1,6 @@
 package cc.colorcat.mvi.internal
 
+import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.DispatchResult
 import cc.colorcat.mvi.FatalErrorHandler
 import cc.colorcat.mvi.GroupTagSelector
@@ -38,9 +39,6 @@ import kotlinx.coroutines.flow.scan
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 
-private const val SNAPSHOT_BUFFER_CAPACITY = 64
-private const val EVENT_BUFFER_CAPACITY = 64
-
 /**
  * Core implementation of [ReactiveContract] that handles the MVI flow processing.
  *
@@ -69,18 +67,19 @@ private const val EVENT_BUFFER_CAPACITY = 64
  * The pipeline contains three channel boundaries, each with a distinct role:
  *
  * ```
- * intentsChannel        (explicit  : intentQueueConfig) — dispatch entry queue
+ * intentsChannel        (explicit  : contractConfig.intentQueue) — dispatch entry queue
  *     ↓ [Default coroutine] toPartialChange + scan
- * snapshot buffer       (fused     : SNAPSHOT_BUFFER_CAPACITY, DROP_OLDEST)
+ * snapshot buffer       (fused     : contractConfig.snapshotBufferCapacity, DROP_OLDEST)
  *     — flowOn(Default) + buffer fused into one
  *     ↓
  * shareIn (Lazily, replay = 0)
  *     ├→ stateFlow — stateIn(Eagerly, conflated by StateFlow)
- *     └→ event buffer (EVENT_BUFFER_CAPACITY, DROP_OLDEST)
+ *     └→ event buffer (contractConfig.eventBufferCapacity, DROP_OLDEST)
  *            → shareIn(WhileSubscribed(5s), replay = 0)
  * ```
  *
- * **intentsChannel** is the public dispatch mailbox. It is created from [intentQueueConfig],
+ * **intentsChannel** is the public dispatch mailbox. It is created from
+ * [ContractConfig.intentQueue],
  * preserving the native [Channel] semantics for special constants such as [Channel.RENDEZVOUS],
  * [Channel.CONFLATED], [Channel.BUFFERED], and [Channel.UNLIMITED].
  *
@@ -92,7 +91,7 @@ private const val EVENT_BUFFER_CAPACITY = 64
  * events) should be discarded rather than delivered late, keeping events timely and relevant.
  *
  * **Event delivery is best-effort**: while [eventFlow] has active collectors, events are extracted
- * from [snapshots] and retained in an [EVENT_BUFFER_CAPACITY]-slot `DROP_OLDEST` buffer. If a
+ * from [snapshots] and retained in an event-only `DROP_OLDEST` buffer. If a
  * collector is slower than production, the oldest pending events are discarded and the newest are
  * kept, so recovering from a stall does not replay a long stale prefix. This buffer is shared by all
  * [eventFlow] collectors: isolation is between the event branch and state/intent processing, not
@@ -142,7 +141,7 @@ private const val EVENT_BUFFER_CAPACITY = 64
  * @param E The event type
  * @param scope The coroutine scope for flow collection; its context must contain a [Job]
  * @param initState The initial state
- * @param intentQueueConfig The dispatch entry queue configuration
+ * @param contractConfig The contract-level queue and buffer configuration
  * @param transformer Transforms intents to partial changes
  * @see ReactiveContract
  * @see IntentTransformer
@@ -151,7 +150,7 @@ private const val EVENT_BUFFER_CAPACITY = 64
 internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event>(
     private val scope: CoroutineScope,
     initState: S,
-    intentQueueConfig: IntentQueueConfig,
+    contractConfig: ContractConfig,
     errorHandler: FatalErrorHandler,
     transformer: IntentTransformer<I, S, E>,
 ) : ReactiveContract<I, S, E> {
@@ -167,8 +166,8 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * optimised for single-producer → single-consumer scenarios, with lower overhead than the
      * broadcast machinery of a SharedFlow.
      *
-     * The channel is configured by [intentQueueConfig]. Special [Channel] constants retain their
-     * native semantics through [IntentQueueConfig.capacity]:
+     * The channel is configured by [ContractConfig.intentQueue]. Special [Channel] constants
+     * retain their native semantics through [IntentQueueConfig.capacity]:
      * - [Channel.RENDEZVOUS]: no entry buffer; [dispatch] only succeeds when the pipeline is ready
      * - [Channel.CONFLATED]: only the latest pending intent is retained
      * - [Channel.BUFFERED]: framework default buffered capacity
@@ -179,8 +178,8 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * completes or the pipeline fails fatally so late [dispatch] calls fail deterministically.
      */
     private val intentsChannel = Channel<I>(
-        capacity = intentQueueConfig.capacity,
-        onBufferOverflow = intentQueueConfig.onBufferOverflow,
+        capacity = contractConfig.intentQueue.capacity,
+        onBufferOverflow = contractConfig.intentQueue.onBufferOverflow,
     ).also { channel ->
         scopeJob.invokeOnCompletion {
             channel.close()
@@ -195,8 +194,9 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      *    strategy transformer used by the handler API may retry each handler Flow independently.
      * 2. Execute transformation and handler flow collection on [Dispatchers.Default]
      * 3. Accumulate changes into snapshots via [scan] on [Dispatchers.Default]
-     * 4. Buffer snapshots between Default computation and [shareIn] ([SNAPSHOT_BUFFER_CAPACITY]
-     *    capacity, drop oldest on overflow — see class KDoc for rationale)
+     * 4. Buffer snapshots between Default computation and [shareIn]
+     *    ([ContractConfig.snapshotBufferCapacity] capacity, drop oldest on overflow — see class
+     *    KDoc for rationale)
      * 5. Share among collectors (started lazily on the first subscriber, no replay). [stateFlow]
      *    is a permanent eager subscriber; [eventFlow] subscribes while it has active collectors
      *    (with a 5-second stop timeout for brief collection gaps)
@@ -277,7 +277,10 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
             errorHandler.handle(cause)
         }
         .flowOn(Dispatchers.Default)
-        .buffer(capacity = SNAPSHOT_BUFFER_CAPACITY, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        .buffer(
+            capacity = contractConfig.snapshotBufferCapacity,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
         .shareIn(scope, SharingStarted.Lazily, 0)
 
     /**
@@ -298,8 +301,9 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * - [SharingStarted.WhileSubscribed] with a 5-second stop timeout: the extraction coroutine
      *   starts with the first collector and stays warm across brief collector absences while no
      *   event is retained for later subscribers (`replay = 0`)
-     * - Independent [EVENT_BUFFER_CAPACITY]-slot `DROP_OLDEST` buffer: when collectors are slower
-     *   than producers, the newest pending events are kept and the oldest backlog is discarded
+     * - Independent [ContractConfig.eventBufferCapacity]-slot `DROP_OLDEST` buffer: when
+     *   collectors are slower than producers, the newest pending events are kept and the oldest
+     *   backlog is discarded
      * - Only emits when an event is present in the snapshot
      *
      * ## Isolation From State and Intents
@@ -320,8 +324,8 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * 1. **No subscriber**: no collector is subscribed at the moment the event is
      *    produced — the event is never delivered and will never be replayed.
      * 2. **Event backlog**: when collectors are slower than producers, this branch's
-     *    buffer ([EVENT_BUFFER_CAPACITY], DROP_OLDEST) discards the oldest pending
-     *    events; the snapshot buffer ([SNAPSHOT_BUFFER_CAPACITY], DROP_OLDEST) can
+     *    buffer ([ContractConfig.eventBufferCapacity], DROP_OLDEST) discards the oldest pending
+     *    events; the snapshot buffer ([ContractConfig.snapshotBufferCapacity], DROP_OLDEST) can
      *    additionally drop events before they ever reach this branch.
      *
      * Both are by design. Event is a best-effort transport for low-frequency, time-sensitive UI
@@ -346,7 +350,10 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * death.
      */
     override val eventFlow: Flow<E> = snapshots.mapNotNull { it.event }
-        .buffer(capacity = EVENT_BUFFER_CAPACITY, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        .buffer(
+            capacity = contractConfig.eventBufferCapacity,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
         .shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000), 0)
 
     /**
@@ -355,11 +362,11 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * The call is non-blocking: the intent is enqueued into [intentsChannel], which guarantees
      * FIFO ordering for non-conflated capacities.
      *
-     * **Buffer overflow**: [intentsChannel] uses [intentQueueConfig]. For bounded queues using
+     * **Buffer overflow**: [intentsChannel] uses [ContractConfig.intentQueue]. For bounded queues using
      * [BufferOverflow.SUSPEND], when the queue is full, the intent is discarded, a warning is
      * logged, and [DispatchResult.Full] is returned. With conflated or dropping policies,
      * [DispatchResult.Submitted] only means the configured queue policy handled the submission.
-     * Update [intentQueueConfig] in [KMvi.configure] or per-contract if your app dispatches intents
+     * Update [ContractConfig.intentQueue] in [KMvi.configure] or per-contract if your app dispatches intents
      * faster than they can be consumed (e.g. rapid scroll events in a low-latency list).
      *
      * @param intent The user intent to process.
@@ -444,7 +451,7 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
 internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> private constructor(
     scope: CoroutineScope,
     initState: S,
-    intentQueueConfig: IntentQueueConfig,
+    contractConfig: ContractConfig,
     retryPolicy: RetryPolicy<I>,
     errorHandler: FatalErrorHandler,
     handleStrategy: HandleStrategy,
@@ -454,7 +461,7 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
 ) : CoreReactiveContract<I, S, E>(
     scope = scope,
     initState = initState,
-    intentQueueConfig = intentQueueConfig,
+    contractConfig = contractConfig,
     errorHandler = errorHandler,
     transformer = strategyTransformer(handleStrategy, hybridStrategyConfig, groupTagSelector, delegate, retryPolicy),
 ) {
@@ -463,7 +470,7 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
      *
      * @param scope The coroutine scope for flow collection
      * @param initState The initial state
-     * @param intentQueueConfig The dispatch entry queue configuration
+     * @param contractConfig The contract-level queue and buffer configuration
      * @param retryPolicy Per-intent policy for handler Flow collection failures before reducer application
      * @param handleStrategy The handling strategy (CONCURRENT/SEQUENTIAL/HYBRID)
      * @param hybridStrategyConfig Runtime configuration for HYBRID strategy
@@ -474,7 +481,7 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
     constructor(
         scope: CoroutineScope,
         initState: S,
-        intentQueueConfig: IntentQueueConfig,
+        contractConfig: ContractConfig,
         retryPolicy: RetryPolicy<I>,
         errorHandler: FatalErrorHandler,
         handleStrategy: HandleStrategy,
@@ -484,7 +491,7 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
     ) : this(
         scope = scope,
         initState = initState,
-        intentQueueConfig = intentQueueConfig,
+        contractConfig = contractConfig,
         retryPolicy = retryPolicy,
         errorHandler = errorHandler,
         handleStrategy = handleStrategy,

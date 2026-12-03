@@ -6,6 +6,7 @@ import cc.colorcat.mvi.GroupTagSelector
 import cc.colorcat.mvi.HandleStrategy
 import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.IntentHandler
+import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.IntentQueueConfig
 import cc.colorcat.mvi.IntentTransformer
 import cc.colorcat.mvi.KMvi
@@ -84,7 +85,7 @@ class ReactiveContractImplTest {
     fun setUp() {
         KMvi.configure {
             copy(
-                intentQueueConfig = IntentQueueConfig(capacity = 64),
+                contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 logger = Logger { _, _, _, _ -> },
             )
         }
@@ -126,7 +127,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -156,7 +157,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -188,7 +189,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -224,7 +225,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -262,7 +263,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -299,7 +300,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract<TestIntent, TestState, TestEvent>(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             // A transformer that terminates while the scope is active would otherwise leave a
             // zombie contract; the pipeline must detect this and route it to the fatal handler.
@@ -327,7 +328,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -361,7 +362,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -405,7 +406,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -457,7 +458,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(localFatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -491,7 +492,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(count = 99, data = "init"),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -512,7 +513,7 @@ class ReactiveContractImplTest {
             CoreReactiveContract(
                 scope = testScope,
                 initState = TestState(),
-                intentQueueConfig = IntentQueueConfig(capacity = -3),
+                contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = -3)),
                 errorHandler = FatalErrorHandler.Rethrow,
                 transformer = strategyTransformer(
                     handleStrategy = HandleStrategy.CONCURRENT,
@@ -534,7 +535,7 @@ class ReactiveContractImplTest {
             CoreReactiveContract(
                 scope = scopeWithoutJob,
                 initState = TestState(),
-                intentQueueConfig = IntentQueueConfig(capacity = 64),
+                contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 errorHandler = FatalErrorHandler.Rethrow,
                 transformer = strategyTransformer(
                     handleStrategy = HandleStrategy.CONCURRENT,
@@ -562,7 +563,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -594,7 +595,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -625,7 +626,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -703,7 +704,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -747,7 +748,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -778,7 +779,7 @@ class ReactiveContractImplTest {
         val contract = StrategyReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             retryPolicy = { _, _, _ -> false },
             errorHandler = FatalErrorHandler.Rethrow,
             handleStrategy = HandleStrategy.CONCURRENT,
@@ -799,7 +800,7 @@ class ReactiveContractImplTest {
         val contract = StrategyReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             retryPolicy = { _, _, _ -> false },
             errorHandler = FatalErrorHandler.Rethrow,
             handleStrategy = HandleStrategy.CONCURRENT,
@@ -828,7 +829,7 @@ class ReactiveContractImplTest {
         val contract = StrategyReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             retryPolicy = { _, _, _ -> false },
             errorHandler = FatalErrorHandler.Rethrow,
             handleStrategy = HandleStrategy.CONCURRENT,
@@ -857,7 +858,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
@@ -878,14 +879,14 @@ class ReactiveContractImplTest {
         val messages = Collections.synchronizedList(mutableListOf<String>())
         KMvi.configure {
             copy(
-                intentQueueConfig = IntentQueueConfig(capacity = 0),
+                contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 0)),
                 logger = Logger { _, _, _, message -> messages += message() },
             )
         }
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 0),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 0)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -917,7 +918,7 @@ class ReactiveContractImplTest {
         val messages = Collections.synchronizedList(mutableListOf<String>())
         KMvi.configure {
             copy(
-                intentQueueConfig = IntentQueueConfig(capacity = Channel.RENDEZVOUS),
+                contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = Channel.RENDEZVOUS)),
                 logger = Logger { _, _, _, message -> messages += message() },
             )
         }
@@ -927,7 +928,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = Channel.RENDEZVOUS),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = Channel.RENDEZVOUS)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -985,7 +986,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = Channel.CONFLATED),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = Channel.CONFLATED)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -1033,10 +1034,10 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(
                 capacity = 1,
                 onBufferOverflow = BufferOverflow.DROP_LATEST,
-            ),
+            )),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -1084,10 +1085,10 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(
                 capacity = 1,
                 onBufferOverflow = BufferOverflow.DROP_OLDEST,
-            ),
+            )),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -1133,7 +1134,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = Channel.UNLIMITED),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = Channel.UNLIMITED)),
             errorHandler = FatalErrorHandler.Rethrow,
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -1173,7 +1174,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = contractScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -1207,7 +1208,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
@@ -1240,7 +1241,7 @@ class ReactiveContractImplTest {
         val contract = CoreReactiveContract(
             scope = testScope,
             initState = TestState(),
-            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
             transformer = strategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,

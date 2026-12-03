@@ -942,10 +942,35 @@ class MyApplication : Application() {
 - `SEQUENTIAL`: All intents process one-by-one
 - `HYBRID`: Mix of bounded concurrency and sequential processing based on markers and grouping
 
-#### IntentQueueConfig
+#### ContractConfig
 
-`intentQueueConfig` configures the dispatch entry queue for each contract. The default is
-`IntentQueueConfig(capacity = 256, onBufferOverflow = BufferOverflow.SUSPEND)`.
+`contractConfig` groups the construction-time configuration for each contract. The default is:
+
+```kotlin
+ContractConfig(
+    intentQueue = IntentQueueConfig(
+        capacity = 256,
+        onBufferOverflow = BufferOverflow.SUSPEND,
+    ),
+    snapshotBufferCapacity = 64,
+    eventBufferCapacity = 16,
+)
+```
+
+- `intentQueue` configures the dispatch entry queue.
+- `snapshotBufferCapacity` bounds the snapshot buffer between state accumulation and the shared
+  state/event streams. Its overflow policy is fixed to `DROP_OLDEST`.
+- `eventBufferCapacity` bounds the event-only buffer after events are extracted from snapshots.
+  Its overflow policy is fixed to `DROP_OLDEST`. A smaller value limits how many older UI effects
+  can be delivered after a slow collector recovers.
+
+`snapshotBufferCapacity` and `eventBufferCapacity` must be positive. Configure them through
+`KMvi.configure { copy(contractConfig = ...) }` or per contract through the `contractConfig`
+parameter.
+
+##### IntentQueueConfig
+
+Within `ContractConfig`, `intentQueue` configures the dispatch entry queue for each contract.
 `dispatch(intent)` is non-blocking and returns a `DispatchResult`.
 
 Allowed capacities are `Channel.BUFFERED`, `Channel.CONFLATED`, `Channel.RENDEZVOUS`, and any

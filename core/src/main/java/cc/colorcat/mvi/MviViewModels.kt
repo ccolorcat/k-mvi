@@ -78,8 +78,8 @@ import cc.colorcat.mvi.internal.StrategyReactiveContract
  * @param S The State type that extends [Mvi.State]
  * @param E The Event type that extends [Mvi.Event]
  * @param initState The initial state of the contract
- * @param intentQueueConfig The dispatch entry queue configuration. Defaults to global config
- *                          [KMvi.intentQueueConfig]
+ * @param contractConfig The contract-level queue and buffer configuration. Defaults to global
+ *                       config [KMvi.contractConfig]
  * @param errorHandler Handles terminal pipeline failures after the intent queue is cancelled. Returning
  *                     suppresses exception propagation but does not recover the contract; throwing
  *                     propagates the failure. Defaults to global config [KMvi.errorHandler]
@@ -93,7 +93,7 @@ import cc.colorcat.mvi.internal.StrategyReactiveContract
  */
 fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
     initState: S,
-    intentQueueConfig: IntentQueueConfig = KMvi.intentQueueConfig,
+    contractConfig: ContractConfig = KMvi.contractConfig,
     errorHandler: FatalErrorHandler = KMvi.errorHandler,
     transformer: IntentTransformer<I, S, E>,
 ): Lazy<ReactiveContract<I, S, E>> {
@@ -101,7 +101,7 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
         CoreReactiveContract(
             scope = viewModelScope,
             initState = initState,
-            intentQueueConfig = intentQueueConfig,
+            contractConfig = contractConfig,
             errorHandler = errorHandler,
             transformer = transformer,
         )
@@ -169,8 +169,8 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
  * @param S The State type that extends [Mvi.State]
  * @param E The Event type that extends [Mvi.Event]
  * @param initState The initial state of the contract
- * @param intentQueueConfig The dispatch entry queue configuration. Defaults to global config
- *                          [KMvi.intentQueueConfig]
+ * @param contractConfig The contract-level queue and buffer configuration. Defaults to global
+ *                       config [KMvi.contractConfig]
  * @param retryPolicy Per-intent policy for exceptions thrown while a returned handler Flow is
  *                    collected. It does not cover synchronous exceptions thrown before
  *                    [IntentHandler.handle] returns. Defaults to global config [KMvi.retryPolicy].
@@ -197,7 +197,7 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
  */
 fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
     initState: S,
-    intentQueueConfig: IntentQueueConfig = KMvi.intentQueueConfig,
+    contractConfig: ContractConfig = KMvi.contractConfig,
     retryPolicy: RetryPolicy<I> = KMvi.retryPolicy,
     errorHandler: FatalErrorHandler = KMvi.errorHandler,
     handleStrategy: HandleStrategy = KMvi.handleStrategy,
@@ -210,7 +210,7 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
         StrategyReactiveContract(
             scope = viewModelScope,
             initState = initState,
-            intentQueueConfig = intentQueueConfig,
+            contractConfig = contractConfig,
             retryPolicy = retryPolicy,
             errorHandler = errorHandler,
             handleStrategy = handleStrategy,

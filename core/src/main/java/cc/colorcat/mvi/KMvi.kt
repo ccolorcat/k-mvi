@@ -142,15 +142,15 @@ object KMvi {
         get() = config.errorHandler
 
     /**
-     * The global dispatch queue configuration.
+     * The global contract configuration.
      *
-     * Controls the dispatch queue buffer for each contract.
-     * With the default [IntentQueueConfig] overflow policy, a full buffer makes
+     * Controls the dispatch queue and bounded pipeline buffers for each contract.
+     * With the default [IntentQueueConfig] overflow policy, a full dispatch queue makes
      * [ReactiveContract.dispatch] return [DispatchResult.Full] after logging a warning.
-     * Dropping and conflated policies follow [DispatchResult.Submitted] semantics.
+     * Dropping and conflated intent policies follow [DispatchResult.Submitted] semantics.
      */
-    internal val intentQueueConfig: IntentQueueConfig
-        get() = config.intentQueueConfig
+    internal val contractConfig: ContractConfig
+        get() = config.contractConfig
 
     /**
      * The global HYBRID runtime configuration.
@@ -225,9 +225,9 @@ object KMvi {
      * }
      * ```
      *
-     * @property intentQueueConfig The dispatch entry queue configuration per contract.
-     *                             Default: [IntentQueueConfig] with capacity 256 and
-     *                             [kotlinx.coroutines.channels.BufferOverflow.SUSPEND].
+     * @property contractConfig Construction-time queue and buffer configuration per contract.
+     *                          Default: [ContractConfig] with an intent queue capacity of 256,
+     *                          a snapshot buffer capacity of 64, and an event buffer capacity of 16.
      * @property handleStrategy The Intent handling strategy. Default: HYBRID
      * @property hybridStrategyConfig Runtime configuration for [HandleStrategy.HYBRID].
      * @property retryPolicy Per-intent policy deciding whether a failed handler Flow is retried
@@ -245,7 +245,7 @@ object KMvi {
      * @see Logger
      */
     data class Configuration(
-        val intentQueueConfig: IntentQueueConfig = IntentQueueConfig(),
+        val contractConfig: ContractConfig = ContractConfig(),
         val handleStrategy: HandleStrategy = HandleStrategy.HYBRID,
         val hybridStrategyConfig: HybridStrategyConfig = HybridStrategyConfig(),
         val retryPolicy: RetryPolicy<Mvi.Intent> = RetryPolicy { _, _, _ -> false },
@@ -254,7 +254,7 @@ object KMvi {
     ) {
         override fun toString(): String {
             return "Configuration(" +
-                "intentQueueConfig=$intentQueueConfig, " +
+                "contractConfig=$contractConfig, " +
                 "handleStrategy=$handleStrategy, " +
                 "hybridStrategyConfig=$hybridStrategyConfig" +
                 ")"

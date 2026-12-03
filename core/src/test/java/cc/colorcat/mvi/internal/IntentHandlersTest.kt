@@ -3,6 +3,7 @@ package cc.colorcat.mvi.internal
 import cc.colorcat.mvi.IntentHandler
 import cc.colorcat.mvi.IntentHandlerDelegate
 import cc.colorcat.mvi.IntentHandlerScope
+import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.IntentQueueConfig
 import cc.colorcat.mvi.KMvi
 import cc.colorcat.mvi.Logger
@@ -27,7 +28,7 @@ class IntentHandlersTest {
     fun setUp() {
         KMvi.configure {
             copy(
-                intentQueueConfig = IntentQueueConfig(capacity = 64),
+                contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 logger = Logger { _, _, _, _ -> },
             )
         }
