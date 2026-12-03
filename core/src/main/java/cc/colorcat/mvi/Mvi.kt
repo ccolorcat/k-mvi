@@ -155,7 +155,8 @@ object Mvi {
      * next frame is produced (any [Snapshot.updateState] drops it). While it is present it is
      * eligible for delivery to current [Contract.eventFlow] collectors; events are never retained
      * or replayed. Delivery is best-effort: an event is dropped when there is no active collector,
-     * and may also be dropped if the shared snapshot pipeline is congested.
+     * and may also be dropped when the event branch's bounded `DROP_OLDEST` buffer or the upstream
+     * snapshot buffer is congested.
      *
      * Use Events for actions that should happen once and not be retained in state, such as
      * showing a toast, navigating to another screen, or playing a sound.
@@ -321,7 +322,7 @@ object Mvi {
      *   subscribers on a best-effort basis and must be cleared when the next frame is produced —
      *   that is why [updateState] drops it. Letting an event carry into a later frame would
      *   re-deliver it, so a non-null [event] is meant to survive only a single frame. See
-     *   [Contract.eventFlow] for absence and congestion loss semantics.
+     *   [Contract.eventFlow] for absence and backlog-loss semantics.
      * - **Type-Safe**: Compiler ensures state and event types match
      *
      * ## Construction

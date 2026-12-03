@@ -121,11 +121,16 @@ interface Contract<S : Mvi.State, E : Mvi.Event> {
      * ```
      *
      * ## Important: Event Lifecycle
-     * Events share the bounded snapshot pipeline used for state propagation. An event is permanently
-     * lost if no collector is active when it is produced. Even with an active collector, a producer
-     * burst or a busy UI thread can fill the snapshot buffer; its `DROP_OLDEST` policy then discards
-     * older snapshots and their events. This is intentional: stale UI effects are discarded instead
-     * of delaying state processing or being delivered as a backlog after the UI recovers.
+     * While collectors are active, events are extracted from the same bounded snapshot pipeline
+     * used for state propagation and retained in a small event-only buffer that keeps the newest
+     * pending events and drops the oldest. The event buffer is shared by all collectors, so a slow
+     * collector can reduce which events remain available to the others. An event is permanently
+     * lost if no collector is active when it is produced (there is no replay). Even with an active
+     * collector, a producer burst or a busy UI thread can overflow the event buffer; its
+     * `DROP_OLDEST` policy then discards the oldest pending events, and the snapshot buffer upstream
+     * can discard snapshots (and their events) before they reach the event branch. This is
+     * intentional: stale UI effects are discarded instead of being delivered as an old backlog
+     * after the UI recovers.
      *
      * Subscribe before dispatching an intent that may produce events, and keep collection lightweight:
      * do not perform blocking I/O, long-running work, or unnecessary suspension in `collect`. If an

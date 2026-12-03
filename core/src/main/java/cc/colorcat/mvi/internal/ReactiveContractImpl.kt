@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 
 private const val SNAPSHOT_BUFFER_CAPACITY = 64
+private const val EVENT_BUFFER_CAPACITY = 64
 
 /**
  * Core implementation of [ReactiveContract] that handles the MVI flow processing.
@@ -65,7 +66,7 @@ private const val SNAPSHOT_BUFFER_CAPACITY = 64
  *
  * ## Buffer and Backpressure
  *
- * The pipeline contains two channel boundaries, each with a distinct role:
+ * The pipeline contains three channel boundaries, each with a distinct role:
  *
  * ```
  * intentsChannel        (explicit  : intentQueueConfig) — dispatch entry queue
@@ -74,6 +75,9 @@ private const val SNAPSHOT_BUFFER_CAPACITY = 64
  *     — flowOn(Default) + buffer fused into one
  *     ↓
  * shareIn (Lazily, replay = 0)
+ *     ├→ stateFlow — stateIn(Eagerly, conflated by StateFlow)
+ *     └→ event buffer (EVENT_BUFFER_CAPACITY, DROP_OLDEST)
+ *            → shareIn(WhileSubscribed(5s), replay = 0)
  * ```
  *
  * **intentsChannel** is the public dispatch mailbox. It is created from [intentQueueConfig],
@@ -87,12 +91,16 @@ private const val SNAPSHOT_BUFFER_CAPACITY = 64
  * for correctness. The DROP_OLDEST policy is intentional — stale snapshots (including their
  * events) should be discarded rather than delivered late, keeping events timely and relevant.
  *
- * **Event delivery is best-effort**: Because snapshots carry events, DROP_OLDEST may silently drop
- * an event even when [eventFlow] has an active collector. This happens when producers outrun the
- * downstream pipeline long enough to fill the snapshot buffer, for example while the UI thread is
- * busy or an event collector is suspended. This is intentional: Event is intended for low-frequency,
- * time-sensitive UI effects, and dropping a stale effect is preferable to blocking state processing
- * or delivering a backlog after the UI recovers.
+ * **Event delivery is best-effort**: while [eventFlow] has active collectors, events are extracted
+ * from [snapshots] and retained in an [EVENT_BUFFER_CAPACITY]-slot `DROP_OLDEST` buffer. If a
+ * collector is slower than production, the oldest pending events are discarded and the newest are
+ * kept, so recovering from a stall does not replay a long stale prefix. This buffer is shared by all
+ * [eventFlow] collectors: isolation is between the event branch and state/intent processing, not
+ * between individual event collectors. An event is still lost when no collector is attached (there
+ * is no replay), when the event buffer overflows, or when the upstream snapshot buffer overflows
+ * before extraction. This is intentional: Event is intended for low-frequency, time-sensitive UI
+ * effects, and dropping stale effects is preferable to delivering an old backlog after the UI
+ * recovers.
  *
  * Keep [eventFlow] collectors lightweight; do not perform blocking I/O or long-running work in
  * `collect`. Data or work that must not be lost belongs in persistent state with acknowledgement,
@@ -189,7 +197,9 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * 3. Accumulate changes into snapshots via [scan] on [Dispatchers.Default]
      * 4. Buffer snapshots between Default computation and [shareIn] ([SNAPSHOT_BUFFER_CAPACITY]
      *    capacity, drop oldest on overflow — see class KDoc for rationale)
-     * 5. Share among collectors (started lazily on the first subscriber, no replay)
+     * 5. Share among collectors (started lazily on the first subscriber, no replay). [stateFlow]
+     *    is a permanent eager subscriber; [eventFlow] subscribes while it has active collectors
+     *    (with a 5-second stop timeout for brief collection gaps)
      *
      * ## Retry Strategy
      *
@@ -227,13 +237,18 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * ## Startup Ordering
      *
      * Sharing is [SharingStarted.Lazily], not `Eagerly`: the upstream (intent consumption) begins
-     * only when the first subscriber attaches. Because [stateFlow] is an eager, permanent subscriber
-     * created during construction, it is guaranteed to be subscribed before the shared flow produces
-     * any snapshot. This removes a dispatcher-dependent race in which this `replay = 0` shared flow
-     * could emit the first snapshot before [stateFlow] had subscribed and thus drop the first state
-     * (possible on multi-threaded contract scopes; never on the `Main.immediate` viewModelScope).
-     * Intents dispatched before subscription simply wait buffered in [intentsChannel] and are
-     * delivered once sharing starts.
+     * only after the first subscriber slot is registered. kotlinx starts a lazy sharing coroutine
+     * `UNDISPATCHED` and parks it on `subscriptionCount`, so slot registration is what releases the
+     * producer — a structural ordering. `Eagerly` would start the sharing coroutine `DEFAULT`
+     * (dispatched) and only give subscribers a *chance* to attach first, which is not enough for a
+     * `replay = 0` shared flow: a snapshot emitted into zero slots is discarded. Intents dispatched
+     * before subscription simply wait buffered in [intentsChannel] and are delivered once sharing
+     * starts.
+     *
+     * [stateFlow] is an eager, permanent subscriber created during construction, and [eventFlow]
+     * only starts extracting snapshots after an external collector attaches. Therefore the state
+     * subscriber is registered before event extraction can start, preserving the lazy-sharing
+     * startup guarantee.
      */
     private val snapshots: SharedFlow<Mvi.Snapshot<S, E>> = intentsChannel.receiveAsFlow()
         .toPartialChange(transformer)
@@ -280,11 +295,21 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * Extracts non-null events from snapshots.
      *
      * ## Characteristics
-     * - [SharingStarted.WhileSubscribed] with a 5 s stop timeout: avoids restarting
-     *   the upstream subscription during brief collector absences (configuration
-     *   changes, Fragment back-stack transitions)
-     * - No replay (events are one-time side effects)
+     * - [SharingStarted.WhileSubscribed] with a 5-second stop timeout: the extraction coroutine
+     *   starts with the first collector and stays warm across brief collector absences while no
+     *   event is retained for later subscribers (`replay = 0`)
+     * - Independent [EVENT_BUFFER_CAPACITY]-slot `DROP_OLDEST` buffer: when collectors are slower
+     *   than producers, the newest pending events are kept and the oldest backlog is discarded
      * - Only emits when an event is present in the snapshot
+     *
+     * ## Isolation From State and Intents
+     *
+     * The buffer above belongs to the event branch and is shared by its collectors. A slow or
+     * suspended event collector cannot delay [stateFlow] updates or hold up intent processing,
+     * because the upstream snapshot buffer is also `DROP_OLDEST`; it only causes older pending
+     * events in the event branch to be dropped. Intents stay isolated for the same reason:
+     * [Mvi.PartialChange] accumulation happens upstream of the snapshot buffer, and that buffer
+     * never suspends the producing coroutine.
      *
      * ## ⚠️ Important: Collector Must Be Active Before Dispatch
      *
@@ -294,9 +319,10 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      *
      * 1. **No subscriber**: no collector is subscribed at the moment the event is
      *    produced — the event is never delivered and will never be replayed.
-     * 2. **Pipeline congestion**: when downstream collectors are slower than
-     *    producers, the snapshot buffer ([SNAPSHOT_BUFFER_CAPACITY], DROP_OLDEST)
-     *    discards the oldest snapshots, including their events.
+     * 2. **Event backlog**: when collectors are slower than producers, this branch's
+     *    buffer ([EVENT_BUFFER_CAPACITY], DROP_OLDEST) discards the oldest pending
+     *    events; the snapshot buffer ([SNAPSHOT_BUFFER_CAPACITY], DROP_OLDEST) can
+     *    additionally drop events before they ever reach this branch.
      *
      * Both are by design. Event is a best-effort transport for low-frequency, time-sensitive UI
      * effects (navigation, toasts, dialogs), not a reliable command queue. Dropping a stale event
@@ -320,6 +346,7 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
      * death.
      */
     override val eventFlow: Flow<E> = snapshots.mapNotNull { it.event }
+        .buffer(capacity = EVENT_BUFFER_CAPACITY, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         .shareIn(scope, SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000), 0)
 
     /**

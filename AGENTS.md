@@ -58,7 +58,8 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
   → flowOn(Default) + buffer(64, DROP_OLDEST)  ┄ fused into one channel
   → shareIn(Lazily, replay=0)
       ├→ stateFlow via stateIn(Eagerly)
-      └→ eventFlow via shareIn(WhileSubscribed, replay=0)
+      └→ eventFlow via buffer(64, DROP_OLDEST)
+           + shareIn(WhileSubscribed(5s), replay=0)
 ```
 
 - **intentsChannel**: dispatch entry, default `IntentQueueConfig(capacity=256, SUSPEND)`
@@ -86,7 +87,7 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 - `PartialChange.apply` exceptions: routed through `FatalErrorHandler` after the queue closes; **not** retried by `RetryPolicy`
 - `CancellationException` escaping a handler while the contract scope is active bypasses `RetryPolicy` and is fatal; convert expected timeouts inside the handler (for example with `withTimeoutOrNull`)
 - `FatalErrorHandler` may return to suppress exception propagation or throw to propagate it; either way, the contract remains terminal and later `dispatch()` returns `Unavailable`
-- `eventFlow` is `SharedFlow` with **no replay** — start collecting before dispatching
+- `eventFlow` is `SharedFlow` with **no replay** — start collecting before dispatching; its event-branch `DROP_OLDEST` buffer keeps the newest pending events so a slow collector does not replay an old prefix. The buffer is shared by event collectors, and the upstream snapshot buffer can also drop events
 - `Snapshot.updateState` **clears the event** — use `updateWith(event) { copy(...) }` to set both
 - `Snapshot.withEvent(event).updateState { ... }` **drops the event** — the `updateState` clears it
 - Intent markers are **mutually exclusive**; implementing both → routed to fallback group with one-time warning

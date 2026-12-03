@@ -39,9 +39,11 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -548,15 +550,14 @@ class ReactiveContractImplTest {
 
     // --- eventFlow ---
     //
-    // IMPORTANT: eventFlow uses WhileSubscribed(5000), so events emitted
-    // before any subscriber connects are LOST.  Always subscribe BEFORE
-    // dispatching intents that produce events.
+    // IMPORTANT: eventFlow is shared with replay = 0, so events emitted before any subscriber
+    // connects are LOST. Always subscribe BEFORE dispatching intents that produce events.
 
     @Test
     fun `dispatch produces events`() = runTest(UnconfinedTestDispatcher()) {
-        // Use a local scope backed by UnconfinedTestDispatcher so that every coroutine
-        // launched by shareIn (WhileSubscribed) runs eagerly — the upstream subscription
-        // to `snapshots` is fully established before dispatch() is called.
+        // Use a local scope backed by UnconfinedTestDispatcher so that the shareIn
+        // coroutines run eagerly — the WhileSubscribed upstream subscription to
+        // `snapshots` is established before dispatch() is called.
         val contractScope = CoroutineScope(UnconfinedTestDispatcher() + SupervisorJob())
         val contract = CoreReactiveContract(
             scope = contractScope,
@@ -576,7 +577,7 @@ class ReactiveContractImplTest {
 
         try {
             // async runs eagerly on UnconfinedTestDispatcher: by the time this line returns,
-            // eventFlow.collect has been entered and WhileSubscribed's upstream coroutine
+            // eventFlow.collect has been entered and the branch's fan-out coroutine
             // (also on UnconfinedTestDispatcher) has subscribed to snapshots.  No yield() needed.
             val eventDeferred = async { contract.eventFlow.first { it is TestEvent.Updated } }
 
@@ -619,7 +620,7 @@ class ReactiveContractImplTest {
     }
 
     @Test
-    fun `eventFlow drops oldest events when snapshot buffer is congested`() = runBlocking {
+    fun `eventFlow drops oldest backlog and keeps the newest events`() = runBlocking {
         val totalEvents = 500
         val contract = CoreReactiveContract(
             scope = testScope,
@@ -647,31 +648,127 @@ class ReactiveContractImplTest {
             ),
         )
         val received = mutableListOf<Int>()
+        val firstReceived = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
 
         val collector = launch {
             contract.eventFlow.collect { event ->
-                received += (event as TestEvent.Message).text.toInt()
-                delay(2)
+                val index = (event as TestEvent.Message).text.toInt()
+                received += index
+                if (index == 0) {
+                    firstReceived.complete(Unit)
+                    resume.await()
+                }
             }
         }
 
         try {
             delay(50)
             contract.dispatch(TestIntent.Increment)
+            withTimeout(5_000) { firstReceived.await() }
+
+            // Let the complete producer burst run while the collector is paused.
             withTimeout(5_000) {
                 contract.stateFlow.first { it.count == totalEvents }
             }
-            delay(totalEvents * 2L + 500L)
-
+            delay(500)
+            resume.complete(Unit)
+            withTimeout(5_000) {
+                while (received.lastOrNull() != totalEvents - 1) delay(1)
+            }
             assertTrue("collector should receive at least one event", received.isNotEmpty())
             assertTrue(
-                "slow event collector should miss some events when snapshot buffer drops oldest; " +
+                "slow event collector should miss some events when the event buffer drops oldest; " +
                     "received ${received.size} of $totalEvents",
                 received.size < totalEvents,
+            )
+            assertEquals(
+                "the event buffer must keep the newest events, so the last one has to be delivered",
+                totalEvents - 1,
+                received.last(),
+            )
+            assertTrue(
+                "after a paused collector resumes, it must not receive an old prefix first; " +
+                    "received ${received.take(12)}",
+                received.getOrNull(1) != null && received[1] >= totalEvents / 2,
             )
         } finally {
             collector.cancel()
         }
+    }
+
+    @Test
+    fun `slow event collector does not delay stateFlow or intent processing`() = runBlocking {
+        val totalChanges = 200
+        val contract = CoreReactiveContract(
+            scope = testScope,
+            initState = TestState(),
+            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            errorHandler = FatalErrorHandler.Rethrow,
+            transformer = strategyTransformer(
+                handleStrategy = HandleStrategy.CONCURRENT,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    flow {
+                        repeat(totalChanges) { index ->
+                            emit(
+                                Mvi.PartialChange<TestState, TestEvent> {
+                                    it.updateWith(TestEvent.Message("$index")) { copy(count = count + 1) }
+                                },
+                            )
+                        }
+                    }
+                },
+                retryPolicy = { _, _, _ -> false },
+            ),
+        )
+
+        // A collector that never returns from collect keeps the event branch suspended forever.
+        val stuckCollector = launch {
+            contract.eventFlow.collect { awaitCancellation() }
+        }
+
+        try {
+            delay(50)
+            contract.dispatch(TestIntent.Increment)
+
+            // The event branch owns a DROP_OLDEST buffer, so its backlog is trimmed without
+            // blocking the shared snapshot pipeline: state still reaches the final value.
+            val state = withTimeout(5_000) { contract.stateFlow.first { it.count == totalChanges } }
+            assertEquals(totalChanges, state.count)
+        } finally {
+            stuckCollector.cancel()
+        }
+    }
+
+    @Test
+    fun `events are dispatched with no subscriber and never replayed`() = runBlocking {
+        val contract = CoreReactiveContract(
+            scope = testScope,
+            initState = TestState(),
+            intentQueueConfig = IntentQueueConfig(capacity = 64),
+            errorHandler = FatalErrorHandler.Rethrow,
+            transformer = strategyTransformer(
+                handleStrategy = HandleStrategy.CONCURRENT,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    Mvi.PartialChange<TestState, TestEvent> {
+                        it.updateWith(TestEvent.Updated) { copy(count = count + 1) }
+                    }.asSingleFlow()
+                },
+                retryPolicy = { _, _, _ -> false },
+            ),
+        )
+
+        contract.dispatch(TestIntent.Increment)
+        withTimeout(5_000) { contract.stateFlow.first { it.count == 1 } }
+        delay(100) // allow any in-flight event to be consumed and dropped
+
+        // No collector was attached when the event was produced, and eventFlow has no replay,
+        // so a late collector receives nothing.
+        assertNull(withTimeoutOrNull(100) { contract.eventFlow.first() })
     }
 
     // --- StrategyReactiveContract ---

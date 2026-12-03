@@ -785,10 +785,10 @@ viewModel.eventFlow.collectEvent(viewLifecycleOwner) {
 }
 ```
 
-> `eventFlow` 是 best-effort UI effect 流，不是可靠命令队列。它不 replay：生命周期低于目标
-> state 时没有活跃 collector，这期间的事件会永久丢失；即使 collector 活跃，生产突发填满
-> `DROP_OLDEST` snapshot buffer 时也可能丢失较早事件。必须可靠保留的结果应建模为带确认的
-> state，或使用能跨生命周期间隙/进程死亡的持久队列。
+> `eventFlow` 是 best-effort UI effect 流，不是可靠命令队列。它不 replay：没有活跃 collector
+> 时事件会丢失；即使 collector 活跃，生产突发填满 event 分支的有界 `DROP_OLDEST` buffer 或
+> 上游 snapshot buffer 时也可能丢失较早事件。event buffer 会保留较新的待处理事件并丢弃较旧
+> 积压。必须可靠保留的结果应建模为带确认的 state，或使用能跨生命周期间隙/进程死亡的持久队列。
 
 ### 将 UI 事件转换为 Intent
 

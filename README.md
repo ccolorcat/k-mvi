@@ -841,10 +841,11 @@ viewModel.eventFlow.collectEvent(viewLifecycleOwner) {
 ```
 
 > `eventFlow` is a best-effort UI-effect stream, not a reliable command queue. Events are not replayed:
-> they are lost without an active collector, and an active collector can still miss older events when
-> producers fill the bounded snapshot buffer (`DROP_OLDEST`). Subscribe before dispatching event-producing
-> intents and keep collectors lightweight—avoid blocking I/O or long-running work. Put outcomes that must
-> not be lost in `stateFlow` with explicit acknowledgement, or use a durable queue when they must survive
+> they are lost without an active collector. With an active collector, a producer burst can still fill
+> the event branch's bounded `DROP_OLDEST` buffer or the upstream snapshot buffer; the event branch keeps
+> the newest pending events and drops older ones. Subscribe before dispatching event-producing intents
+> and keep collectors lightweight—avoid blocking I/O or long-running work. Put outcomes that must not be
+> lost in `stateFlow` with explicit acknowledgement, or use a durable queue when they must survive
 > lifecycle gaps or process death.
 
 ### Converting UI Events to Intents
