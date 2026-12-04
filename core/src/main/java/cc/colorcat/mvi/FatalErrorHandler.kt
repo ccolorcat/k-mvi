@@ -1,30 +1,20 @@
 package cc.colorcat.mvi
 
 /**
- * Handles terminal failures in the MVI processing pipeline.
+ * Handles terminal pipeline failures after the intent queue has been cancelled.
  *
- * This hook is for developer errors and failures that the configured [RetryPolicy] gives up on.
- * It also receives cancellation exceptions that escape a handler Flow or custom transformer while
- * the contract scope is still active; these are terminal and are not retried. Normal cancellation
- * caused by contract-scope shutdown bypasses this hook.
- * K-MVI cancels the contract's intent queue before invoking it, so it cannot recover or restart
- * processing. Implementations choose how the terminal failure is exposed:
- * - Return normally to suppress exception propagation after observing or reporting the failure.
- * - Throw the received error or another exception to propagate it from the processing coroutine.
- *
- * In either case, the contract remains unavailable and later dispatches return
- * [DispatchResult.Unavailable].
+ * Returning suppresses propagation; throwing propagates the error. In both cases the contract
+ * remains unavailable.
  */
 fun interface FatalErrorHandler {
     /**
-     * Handles the terminal [error]. Returning suppresses exception propagation; throwing exposes
-     * the original or a replacement exception. Neither choice resumes contract processing.
+     * Handles [error]. Returning does not recover the contract.
      */
     fun handle(error: Throwable)
 
     companion object {
         /**
-         * Propagates the original error from the processing coroutine.
+         * Propagates the original error.
          */
         val Rethrow: FatalErrorHandler = FatalErrorHandler { error ->
             throw error
