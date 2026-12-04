@@ -1,9 +1,6 @@
 package cc.colorcat.mvi
 
 import android.util.Log
-import cc.colorcat.mvi.internal.chunkForLogcat
-import cc.colorcat.mvi.internal.formatLogText
-
 
 /**
  * A functional interface for logging.
@@ -78,10 +75,12 @@ fun interface Logger {
          *
          * ## Logcat payload behavior
          *
-         * For [VERBOSE], [DEBUG], [INFO], [WARN], and [ERROR], the fully formatted message and
-         * stack trace are passed to the corresponding `android.util.Log` method as one payload;
-         * Android Logcat may truncate very long entries. [ASSERT] and unknown priorities are split
-         * with [chunkForLogcat] and written through `Log.println`.
+         * The default implementation delegates to Android's `android.util.Log` directly and does
+         * not split messages into chunks. For [VERBOSE], [DEBUG], [INFO], [WARN], and [ERROR], the
+         * message and cause are passed through the corresponding Throwable overload. [ASSERT] and
+         * unknown priorities are written once through `Log.println`; if a cause is supplied for an
+         * unknown priority, it is appended to the message text. Android Logcat may truncate very
+         * long entries.
          *
          * @param threshold The minimum priority level to log (default: WARN).
          *                  Messages below this level will be ignored.
@@ -91,16 +90,25 @@ fun interface Logger {
             return Logger { priority, tag, cause, message ->
                 // Only log if priority meets or exceeds the threshold
                 if (priority >= threshold) {
-                    val text = formatLogText(message(), cause)
                     when (priority) {
-                        VERBOSE -> Log.v(tag, text, null)
-                        DEBUG -> Log.d(tag, text, null)
-                        INFO -> Log.i(tag, text, null)
-                        WARN -> Log.w(tag, text, null)
-                        ERROR -> Log.e(tag, text, null)
+                        VERBOSE -> Log.v(tag, message(), cause)
+                        DEBUG -> Log.d(tag, message(), cause)
+                        INFO -> Log.i(tag, message(), cause)
+                        WARN -> Log.w(tag, message(), cause)
+                        ERROR -> Log.e(tag, message(), cause)
                         // Do not map ASSERT to Log.wtf(): wtf may report the failure or terminate
-                        // the process. Preserve the requested priority with chunked println calls.
-                        else -> text.chunkForLogcat().forEach { Log.println(priority, tag, it) }
+                        // the process. Preserve the requested priority with a single println call.
+                        else -> {
+                            val text = if (cause == null) {
+                                message()
+                            } else {
+                                buildString {
+                                    appendLine(message())
+                                    append(cause.stackTraceToString())
+                                }
+                            }
+                            Log.println(priority, tag, text)
+                        }
                     }
                 }
             }

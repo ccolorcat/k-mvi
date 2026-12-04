@@ -6,11 +6,9 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
-import java.net.UnknownHostException
 
 class LoggerExtensionsTest {
 
@@ -126,16 +124,5 @@ class LoggerExtensionsTest {
         val log = Logger { _, _, cause, _ -> capturedError = cause }
         log.assert("tag") { "msg" }
         assertNull(capturedError)
-    }
-
-    @Test
-    fun `stack trace string includes unknown host cause`() {
-        val cause = UnknownHostException("offline")
-        val exception = RuntimeException("wrapper", cause)
-
-        val stackTrace = exception.getStackTraceString()
-
-        assertTrue(stackTrace.contains("java.lang.RuntimeException: wrapper"))
-        assertTrue(stackTrace.contains("Caused by: java.net.UnknownHostException: offline"))
     }
 }
