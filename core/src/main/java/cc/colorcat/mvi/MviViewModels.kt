@@ -55,6 +55,8 @@ import cc.colorcat.mvi.internal.StrategyReactiveContract
  *                                 repository.loadData()
  *                             }
  *                             emit(PartialChange.DataLoaded(data))
+ *                         } catch (e: kotlinx.coroutines.CancellationException) {
+ *                             throw e
  *                         } catch (e: Exception) {
  *                             emit(PartialChange.Error(e))
  *                         } finally {
@@ -187,8 +189,10 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
  *                       and produce no state change. Supply a non-null handler to opt into the
  *                       centralized-dispatch pattern; fallback emits no WARN, but is recorded at
  *                       INFO like registered handling.
- * @param setup A lambda with [IntentHandlerScope] receiver to register Intent handlers; its
- *              `reified` helpers take only the intent type (`register<MyIntent> { ... }`)
+ * @param setup A lambda with [IntentHandlerScope] receiver used to register handlers when the
+ *              lazy contract is first created; its `reified` helpers take only the intent type
+ *              (`register<MyIntent> { ... }`). This setup is the public configuration entry point;
+ *              it is not a live registry handle for mutating handlers after contract creation.
  * @return A [Lazy] delegate that creates the [ReactiveContract] when first accessed
  * @see ReactiveContract
  * @see HandleStrategy

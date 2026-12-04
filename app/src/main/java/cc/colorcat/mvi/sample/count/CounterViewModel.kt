@@ -118,10 +118,11 @@ class CounterViewModel : ViewModel() {
      * lambda runs, regardless of which [cc.colorcat.mvi.HandleStrategy] is active.
      *
      * Contrast this with reading [stateFlow]`.value` in the handler body (the previous form of
-     * this handler): that value is captured at *handler-invocation* time. Under CONCURRENT or
-     * HYBRID strategies another intent's change may be applied between invocation and `apply()`,
-     * making the handler-body read stale and the boundary decision incorrect. `old.state` inside
-     * the lambda is the strategy-agnostic, always-correct alternative.
+     * this handler): that value is the latest value published by the observation pipeline, which
+     * is updated asynchronously from `scan`. A handler Flow may complete after its change was
+     * applied but before `stateFlow` publishes it, so a handler-body read can be stale under any
+     * strategy, including SEQUENTIAL. `old.state` inside the lambda is the snapshots accumulated
+     * at `apply()` time and is the strategy-agnostic source for state-dependent decisions.
      *
      * @param intent The decrement intent (unused; its type selects this handler)
      * @return A change that either decrements the count or emits a "limit reached" toast

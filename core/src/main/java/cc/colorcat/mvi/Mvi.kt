@@ -134,7 +134,7 @@ object Mvi {
      * State should be a data class that contains all the information needed to
      * render the UI. It should be immutable - any changes create a new instance.
      *
-     * Contrast with [Event], which is transient and lives in exactly one frame.
+     * Contrast with [Event], which is transient and is intended to occupy a single frame.
      *
      * Example:
      * ```
@@ -150,13 +150,16 @@ object Mvi {
     /**
      * Represents a one-time side effect — a **transient** part of a single frame.
      *
-     * In the frame model (see [PartialChange]), an Event is the **fleeting** part of a
-     * frame: it exists in **exactly one frame** and is cleared or replaced the moment the
-     * next frame is produced (any [Snapshot.updateState] drops it). While it is present it is
-     * eligible for delivery to current [Contract.eventFlow] collectors; events are never retained
-     * or replayed. Delivery is best-effort: an event is dropped when there is no active collector,
-     * and may also be dropped when the event branch's bounded `DROP_OLDEST` buffer or the upstream
-     * snapshot buffer is congested.
+     * In the frame model (see [PartialChange]), an Event is the **fleeting** part of a frame.
+     * It is intended to be attached to one frame and cleared or replaced when the next frame is
+     * produced. [Snapshot.updateState] clears it; [Snapshot.withEvent] and [Snapshot.updateWith]
+     * attach or replace it. The framework does **not** automatically clear an event from an
+     * arbitrary [Snapshot] returned by a custom [PartialChange], so reducers must not carry the
+     * same event into multiple frames. While it is present it is eligible for delivery to current
+     * [Contract.eventFlow] collectors; events are never retained or replayed. Delivery is a
+     * best-effort broadcast: each delivered event is offered to every active collector, dropped
+     * when there is no active collector, and may also be dropped when the event branch's bounded
+     * `DROP_OLDEST` buffer or the upstream snapshot buffer is congested.
      *
      * Use Events for actions that should happen once and not be retained in state, such as
      * showing a toast, navigating to another screen, or playing a sound.
@@ -267,6 +270,8 @@ object Mvi {
      *                 copy(loading = false, data = data)
      *             }
      *         })
+     *     } catch (e: kotlinx.coroutines.CancellationException) {
+     *         throw e
      *     } catch (e: Exception) {
      *         // Third: handle error and emit error event
      *         emit(Mvi.PartialChange { snapshot ->
@@ -318,11 +323,12 @@ object Mvi {
      * ## Key Characteristics
      *
      * - **Immutable**: All methods return new instances; the original is never modified
-     * - **Event Lifecycle**: The [event] lives in exactly one frame. It is offered to current
-     *   subscribers on a best-effort basis and must be cleared when the next frame is produced —
-     *   that is why [updateState] drops it. Letting an event carry into a later frame would
-     *   re-deliver it, so a non-null [event] is meant to survive only a single frame. See
-     *   [Contract.eventFlow] for absence and backlog-loss semantics.
+     * - **Event Lifecycle**: The [event] is intended to survive one frame. It is offered to every
+     *   current subscriber on a best-effort basis and must be cleared when the next frame is
+     *   produced; [updateState] drops it. The framework does not automatically clear an event from
+     *   an arbitrary Snapshot returned by a custom [PartialChange], so letting an event carry into a
+     *   later frame can re-deliver it. See [Contract.eventFlow] for broadcast, absence, and
+     *   backlog-loss semantics.
      * - **Type-Safe**: Compiler ensures state and event types match
      *
      * ## Construction
@@ -355,8 +361,9 @@ object Mvi {
          * The [transform] function receives the current state and should return
          * a new state instance. Any pending event is cleared in the new snapshot.
          *
-         * **Note**: This method clears any pending event by design — an event lives in
-         * exactly one frame (see [Snapshot]). If you need to update state while also
+         * **Note**: This method clears any pending event by design — an event is intended to
+         * occupy one frame (see [Snapshot]), and this method enforces that when it is used.
+         * If you need to update state while also
          * setting an event in the same frame, use [updateWith] instead.
          *
          * Example:

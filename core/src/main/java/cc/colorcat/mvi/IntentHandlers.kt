@@ -124,13 +124,21 @@ fun interface IntentHandler<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> {
 
 
 /**
- * A registry for managing intent handlers dynamically.
+ * A registry abstraction used by the contract setup DSL.
  *
- * IntentHandlerRegistry allows you to register and unregister handlers for specific
- * intent types at runtime. This is useful for:
- * - Modular architecture where different modules handle different intents
- * - Dynamic feature loading/unloading
- * - Testing with mock handlers
+ * Application code registers and unregisters handlers through the public setup block of
+ * `ViewModel.contract(...)`:
+ *
+ * ```kotlin
+ * private val contract by contract(initState = MyState()) {
+ *     register<LoadDataIntent> { intent -> /* ... */ }
+ *     register<RefreshIntent> { intent -> /* ... */ }
+ * }
+ * ```
+ *
+ * Setup runs when the lazy contract is first created. The implementation used by the framework is
+ * internal; the registry is exposed as an abstraction so the setup DSL can use typed
+ * register/unregister helpers without exposing runtime implementation details.
  *
  * ## Usage Pattern
  *

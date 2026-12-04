@@ -275,10 +275,13 @@ fun <S : Mvi.State, A> Flow<S>.collectProperty(
  *
  * ## Event Delivery and Lifecycle
  *
- * Contract events are hot and have no replay. When lifecycle is below [state], collection is
- * cancelled; events emitted during that interval are permanently lost and are not delivered after
- * restart. If an outcome must not be lost, represent it as acknowledged state or use a durable
- * queue. See [Contract.eventFlow] for the complete delivery contract.
+ * Contract events are hot and have no replay. Calling `collectEvent` registers a lifecycle
+ * observer; actual collection starts only when the lifecycle reaches [state] and stops below it.
+ * For example, with the default `STARTED`, calling `collectEvent` in `onViewCreated` does not make
+ * the event branch active until `onStart`. Events emitted before then are permanently lost and are
+ * not delivered after restart. Dispatch event-producing initial intents only after collection is
+ * active, or model outcomes that must not be lost as acknowledged state / a durable queue. See
+ * [Contract.eventFlow] for the complete delivery contract.
  *
  * Each call creates an independent lifecycle registration. Register once per view lifecycle to
  * avoid duplicate handling. In a Fragment, use `viewLifecycleOwner`, not the Fragment itself.
@@ -335,6 +338,9 @@ fun <E : Mvi.Event> Flow<E>.collectEvent(
  *
  * Collection is cancelled below the requested lifecycle state. Because contract events are hot and
  * have no replay, events emitted while inactive are permanently lost; see [Contract.eventFlow].
+ * Registering an `EventCollector` does not start collection immediately: collection begins only
+ * after the lifecycle reaches [state]. In particular, collectors registered in `onViewCreated`
+ * are not active until the owner reaches the default `STARTED` state.
  *
  * ## Key Features
  *

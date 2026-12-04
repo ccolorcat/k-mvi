@@ -24,9 +24,17 @@ import kotlinx.coroutines.channels.Channel
  *                    [Channel.RENDEZVOUS], or any positive Int including [Channel.UNLIMITED]. When
  *                    using [Channel.CONFLATED], only the latest pending intent is retained, so an
  *                    older pending intent may never be processed.
+ *
+ *                    **Important:** Kotlinx materializes [Channel.BUFFERED] and
+ *                    [Channel.RENDEZVOUS] with an effective capacity of `1` when
+ *                    [onBufferOverflow] is not [BufferOverflow.SUSPEND]. Use `SUSPEND` with
+ *                    those constants when their documented runtime-default or rendezvous
+ *                    behavior is required.
  * @property onBufferOverflow The overflow policy used when the queue has no free capacity. It must
  *                            be [BufferOverflow.SUSPEND] when [capacity] is [Channel.CONFLATED];
- *                            other combinations are rejected during construction.
+ *                            other combinations are rejected during construction. For
+ *                            [Channel.BUFFERED] and [Channel.RENDEZVOUS], non-`SUSPEND` policies
+ *                            change the effective capacity to `1` (see [capacity]).
  */
 data class IntentQueueConfig(
     val capacity: Int = DEFAULT_CAPACITY,

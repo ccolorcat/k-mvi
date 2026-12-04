@@ -95,7 +95,7 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 - A CONFLATED HYBRID group is latest-wins and can replace an older pending intent in that group
 - Handler lookup is **exact class match** — parent-class registration does NOT catch subclasses
 - `dispatch()` uses `Channel.trySend` — non-blocking; with `SUSPEND` overflow, returns `Full` instead of suspending
-- Deciding in handler via `stateFlow.value` may read stale state under CONCURRENT/HYBRID — use `old.state` inside `apply` for freshness
+- Deciding in a handler via `stateFlow.value` is not synchronized with `scan`; the value may be stale under any strategy (even SEQUENTIAL) — use `old.state` inside `apply` for state-dependent decisions
 
 ---
 

@@ -19,7 +19,7 @@
 
 ✅ **零模板代码**：干净的 API 设计，减少重复代码
 
-✅ **生产就绪**：内置重试策略、fatal 错误钩子、R8 规则与日志系统
+✅ **生产就绪**：内置重试策略、fatal 错误钩子、R8 安全的类型路由与日志系统
 
 ## 目录
 
@@ -68,7 +68,7 @@ sealed interface CounterContract {
         val countText: String get() = count.toString()
     }
 
-    // Event：一次性副作用，仅被消费一次
+    // Event：一次性副作用，best-effort 广播给活跃 collector，无 replay
     sealed interface Event : Mvi.Event {
         data class ShowToast(val message: CharSequence) : Event
     }
@@ -102,7 +102,8 @@ class CounterViewModel : ViewModel() {
 
     fun dispatch(intent: Intent) = contract.dispatch(intent)
 
-    // 在 change 内部做判断。简洁，且在分支只是一行简单守卫时是可以接受的。
+    // 依赖当前状态的判断应放在 apply(old) 中，old.state 是已累加的最新 snapshot。
+    // 不要在 handler 中读取 stateFlow.value：stateFlow 异步发布，即使 SEQUENTIAL 也可能读到旧值。
     private fun handleIncrement(intent: Intent.Increment) = PartialChange { old ->
         if (old.state.count == COUNT_MAX) {
             old.withEvent(Event.ShowToast("Already reached $COUNT_MAX"))
@@ -111,12 +112,11 @@ class CounterViewModel : ViewModel() {
         }
     }
 
-    // 在 handler 中做判断，从而让每个 PartialChange 保持最小化——只更新 snapshot。
-    private fun handleDecrement(intent: Intent.Decrement): PartialChange {
-        return if (stateFlow.value.count == COUNT_MIN) {
-            PartialChange { it.withEvent(Event.ShowToast("Already reached $COUNT_MIN")) }
+    private fun handleDecrement(intent: Intent.Decrement) = PartialChange { old ->
+        if (old.state.count == COUNT_MIN) {
+            old.withEvent(Event.ShowToast("Already reached $COUNT_MIN"))
         } else {
-            PartialChange { it.updateState { copy(count = count - 1) } }
+            old.updateState { copy(count = count - 1) }
         }
     }
 
@@ -128,6 +128,8 @@ class CounterViewModel : ViewModel() {
             emit(PartialChange {
                 it.updateWith(Event.ShowToast("Reset successfully")) { copy(count = 0) }
             })
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emit(PartialChange { it.withEvent(Event.ShowToast("Reset failed")) })
         } finally {
@@ -137,9 +139,10 @@ class CounterViewModel : ViewModel() {
 }
 ```
 
-> 两个同步 handler 的写法是刻意不同的。`PartialChange` 在状态累加器内部运行，应保持极简——它唯一的职责
-> 就是更新 snapshot。因此随着分支变多，应优先在 handler 中做判断（`handleDecrement`），而非在 change
-> 内部分支（`handleIncrement`）。完整带注释的版本见 [`app`](app/) 模块中的 `CounterViewModel`。
+> `PartialChange` 在状态累加器内部运行，应保持极简——它的职责是迁移 snapshot。依赖当前状态的判断
+> 应使用 `apply` 中的 `old.state`，不要在 handler 中读取 `stateFlow.value`：`stateFlow` 是异步发布的
+> 观察流，不是 reducer 当前 snapshot 的同步视图。完整带注释的版本见 [`app`](app/) 模块中的
+> `CounterViewModel`。
 
 ### 3. 连接 UI（Activity/Fragment）
 
@@ -223,7 +226,7 @@ Intent ──handler──▶ PartialChange ──apply(old)──▶ Snapshot(S
 
 用户操作或系统事件——管线的**入口**。你派发一个 `Intent`，框架将其路由到 handler，handler 产生 `PartialChange`。在 **HYBRID** 策略下，标记子接口决定 Intent 相对于其他 Intent 的调度方式：
 
-- `Mvi.Intent.Concurrent`：并行处理——用于独立操作（刷新、上报埋点）。
+- `Mvi.Intent.Concurrent`：进入同一个并发组，按 `flatMapMerge` 默认上限（16）并发处理——用于独立操作（刷新、上报埋点）。
 - `Mvi.Intent.Sequential`：按顺序逐个处理——用于依赖顺序的操作（计数器自增、提交表单）。
 - 无标记：回退到**分组**调度——同组内顺序、不同组间并行（例如将数据库写入操作归为一组）。
 
@@ -267,7 +270,7 @@ viewModel.stateFlow.collectState(viewLifecycleOwner) {
 
 #### 3. Event
 
-帧的**一次性**部分——那些**不属于 State** 的一次性副作用：显示 Toast/SnackBar、导航、触发动画。Event 转瞬即逝：它只存在于**恰好一帧**中，被分发给活动的收集器（若无监听者则丢弃），并在下一帧产生时被**清除或替换**。
+帧的**一次性**部分——那些**不属于 State** 的一次性副作用：显示 Toast/SnackBar、导航、触发动画。Event 应只附加在一帧上，并以 best-effort 方式广播给当前活跃 collector（无 collector 则丢弃）；reducer 应在生成下一帧时清除或替换它。`updateState` 会清除 event，`withEvent` / `updateWith` 会附加或替换 event。框架不会自动清空自定义 `PartialChange` 返回的任意 Snapshot 中的 event。
 
 ```kotlin
 sealed interface Event : Mvi.Event {
@@ -287,7 +290,7 @@ sealed interface Event : Mvi.Event {
 - `withEvent(Event.ShowToast("Already at max"))`——附加一个事件，保持状态不变。
 - `updateWith(Event.ShowToast("Synced")) { copy(count = 0) }`——在同一帧中修改状态**并**附加事件。
 
-`updateState` 清除 event 是有意为之且承担着重要职责：event 必须只存在于一帧中，否则会在后续每一帧中被重复投递。
+`updateState` 清除 event 是有意为之：event 应只存在一帧，否则可能在后续帧中重复投递。由于框架不会检查或改写自定义 `PartialChange` 的返回值，reducer 必须避免把同一个 event 有意带入多个 snapshot。
 
 #### 5. PartialChange
 
@@ -315,7 +318,7 @@ flow {
 暴露给 UI 的只读接口：
 
 - `stateFlow: StateFlow<S>`：状态变化的热流
-- `eventFlow: Flow<E>`：一次性事件的流
+- `eventFlow: Flow<E>`：一次性 UI 事件的 best-effort 广播流（无 replay）
 
 #### 7. ReactiveContract
 
@@ -329,7 +332,7 @@ K-MVI 支持三种 Intent 处理策略：
 
 #### 1. CONCURRENT（并发）
 
-所有 Intent 并行处理。适用于独立操作。
+所有 Intent 走 `flatMapMerge`，默认最多 16 个 handler Flow 并发执行；超出的 Intent 等待空闲槽位。适用于独立操作。
 
 ```kotlin
 KMvi.configure {
@@ -351,8 +354,8 @@ KMvi.configure {
 
 结合两种方式：
 
-- 标记为 `Mvi.Intent.Concurrent` 的 Intent 并行处理
-- 标记为 `Mvi.Intent.Sequential` 的 Intent 顺序处理
+- 标记为 `Mvi.Intent.Concurrent` 的 Intent 进入同一个并发组，默认最多 16 个 handler Flow 并发执行
+- 标记为 `Mvi.Intent.Sequential` 的 Intent 进入同一个全局顺序组
 - Intent 可分组（组内顺序，组间并行）
 
 ##### 全局配置（应用级）
@@ -366,8 +369,8 @@ KMvi.configure {
         hybridStrategyConfig = HybridStrategyConfig(
             groupChannelCapacity = Channel.BUFFERED,
         ),
-        retryPolicy = { attempt, cause ->
-            attempt < 3 && cause is IOException
+        retryPolicy = { intent, attempt, cause ->
+            attempt < 3 && cause is IOException && intent is MyApp.RetryableIntent
         },
         logger = Logger(Logger.DEBUG),
     )
@@ -439,11 +442,11 @@ class MyViewModel : ViewModel() {
     // 所有 Intent 处理集中在同一方法——易于阅读和维护
     private fun handleIntent(intent: MyIntent): Flow<MyPartialChange> {
         return when (intent) {
-            is MyIntent.Increment -> handleIncrement(intent)
-            is MyIntent.Decrement -> handleDecrement(intent)
+            is MyIntent.Increment -> handleIncrement(intent).asSingleFlow()
+            is MyIntent.Decrement -> handleDecrement(intent).asSingleFlow()
             is MyIntent.LoadData -> handleLoadData(intent)
             is MyIntent.SaveData -> handleSaveData(intent)
-        }.asSingleFlow()
+        }
     }
 
     private fun handleIncrement(intent: MyIntent.Increment): MyPartialChange {
@@ -468,6 +471,8 @@ class MyViewModel : ViewModel() {
         try {
             val data = repository.loadData(intent.id)
             emit(MyPartialChange { it.updateState { copy(loading = false, data = data) } })
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emit(
                 MyPartialChange {
@@ -785,10 +790,16 @@ viewModel.eventFlow.collectEvent(viewLifecycleOwner) {
 }
 ```
 
-> `eventFlow` 是 best-effort UI effect 流，不是可靠命令队列。它不 replay：没有活跃 collector
-> 时事件会丢失；即使 collector 活跃，生产突发填满 event 分支的有界 `DROP_OLDEST` buffer 或
-> 上游 snapshot buffer 时也可能丢失较早事件。event buffer 会保留较新的待处理事件并丢弃较旧
-> 积压。必须可靠保留的结果应建模为带确认的 state，或使用能跨生命周期间隙/进程死亡的持久队列。
+> `eventFlow` 是 best-effort broadcast，不是可靠命令队列。它没有 replay：没有活跃 collector
+> 时事件会丢失；每个活跃 collector 都会收到被投递的同一事件（没有全局 ack/consume 保证）。
+> 即使 collector 活跃，生产突发填满 event 分支的有界 `DROP_OLDEST` buffer 或上游 snapshot buffer
+> 时也可能丢失较早事件。event buffer 会保留较新的待处理事件并丢弃较旧积压。
+>
+> 生命周期状态会影响订阅时机：`collectEvent` 会注册 lifecycle observer，但只有 owner 达到指定的
+> `Lifecycle.State`（默认 `STARTED`）时才真正开始收集。在 `onViewCreated` 中调用它并不会让
+> event 分支立即活跃。应先订阅并等待 collection 真正开始后再 dispatch；初始的 event-producing
+> intent 应在进入 `STARTED`/`RESUMED` 后再派发，或把不能丢失的结果建模为带确认的 state。必须
+> 跨生命周期间隙/进程死亡保留的结果应使用持久队列。
 
 ### 将 UI 事件转换为 Intent
 
@@ -825,7 +836,7 @@ checkbox.doOnCheckedChange { isChecked ->
 button.doOnClick {
     trySend(SubmitIntent).onFailure { /* 上报或明确接受丢弃 */ }
 }
-    .debounceLeading(500) // 首次点击后 500ms 内忽略后续点击
+    .debounceLeading(500) // 滑动窗口：每次事件都会重置 500ms 的间隔要求
     .launchWithLifecycle(viewLifecycleOwner) { viewModel.dispatch(it) }
 ```
 
@@ -855,8 +866,8 @@ class MyApplication : Application() {
                 handleStrategy = HandleStrategy.HYBRID,
 
                 // Intent 处理失败的重试策略
-                retryPolicy = { attempt, cause ->
-                    attempt < 3 && cause is IOException // attempt 从 0 开始计数
+                retryPolicy = { intent, attempt, cause ->
+                    attempt < 3 && cause is IOException && intent is MyApp.RetryableIntent
                 },
 
                 // Hybrid 策略配置
@@ -879,7 +890,7 @@ class MyApplication : Application() {
 
 #### HandleStrategy
 
-- `CONCURRENT`：所有 Intent 并行处理
+- `CONCURRENT`：所有 Intent 走 `flatMapMerge`，默认最多 16 个 handler Flow 并发执行
 - `SEQUENTIAL`：所有 Intent 逐个顺序处理
 - `HYBRID`：基于 Intent 标记和分组，混合并发与顺序
 
@@ -913,7 +924,9 @@ ContractConfig(
 `ContractConfig.intentQueue` 配置每个 contract 的分发入口队列。
 `dispatch(intent)` 是非阻塞的，返回 `DispatchResult`。
 
-允许的容量值包括 `Channel.BUFFERED`、`Channel.CONFLATED`、`Channel.RENDEZVOUS` 以及任何正数 `Int`（包括 `Channel.UNLIMITED`）。对于大多数业务 Intent，推荐使用默认的 `BufferOverflow.SUSPEND`，因为它给出最清晰的结果语义：
+允许的容量值包括 `Channel.BUFFERED`、`Channel.CONFLATED`、`Channel.RENDEZVOUS` 以及任何正数 `Int`（包括 `Channel.UNLIMITED`）。对于大多数业务 Intent，推荐使用默认的 `BufferOverflow.SUSPEND`，因为它给出最清晰的结果语义。
+
+> **容量注意：** 当 overflow 策略不是 `SUSPEND` 时，Kotlinx 会把 `Channel.BUFFERED` 和 `Channel.RENDEZVOUS` 实际创建为容量 `1` 的 channel，而不是运行时默认缓冲容量或真正的 rendezvous 语义。需要这些常量原本的缓冲行为时，应搭配 `SUSPEND`。
 
 - 有界容量或 `Channel.BUFFERED` + `SUSPEND`：`Submitted` 表示 Intent 已进入队列或被管线接收；如果队列已满，dispatch 返回 `Full`。
 - `Channel.RENDEZVOUS` + `SUSPEND`：`Submitted` 表示有接收者就绪并取走了 Intent；否则返回 `Full`。
@@ -926,18 +939,24 @@ ContractConfig(
 
 #### RetryPolicy
 
-一个函数 `(attempt: Long, cause: Throwable) -> Boolean`，决定失败后是否重试。
-`attempt` 遵循 `Flow.retryWhen` 语义，**从 0 开始计数**（`0` = 第一次重试）。
+`RetryPolicy<I>` 接收 `(intent: I, attempt: Long, cause: Throwable)`，决定是否重新收集该 handler 返回的 Flow。重试绑定在每个 Intent 自己的 handler Flow 上，不会重启整个 contract pipeline。`attempt` 遵循 `Flow.retryWhen` 语义，**从 0 开始计数**（`0` = 第一次重试）。
 
-默认策略：
+该自动策略只属于 handler-based `contract(...)` API。低层 transformer-based API 不会自动挂载 `RetryPolicy`；自定义 `IntentTransformer` 需要自己处理重试。
+
+重试边界：
+- 在返回 Flow 被收集期间抛出的异常会进入该策略。
+- 在 `handle()` 返回 Flow 之前同步抛出的异常不会进入该策略。
+- handler 自己捕获并消费的异常不会被策略看到。
+- `PartialChange.apply` 抛出的异常位于 reducer 阶段，不会被重试。
+- 即使策略看到了异常，也只有返回 `true` 时才会重试。
+
+默认策略是**不自动重试**：
 
 ```kotlin
-{ attempt, cause ->
-    attempt < 3 && cause is IOException // 对 attempt 0..2 重试瞬时 I/O 错误
-}
+RetryPolicy { _, _, _ -> false }
 ```
 
-> 默认策略不重试编程错误，如 `IllegalStateException`、`IllegalArgumentException` 或 `NullPointerException`。如果你的应用有额外的领域特定瞬时故障，请覆盖此策略。
+> 重试会从 Flow 开头重新收集，并重放失败前已经发射的 `PartialChange`。已应用的 state 和已投递的 event 不会回滚；也可能重复执行失败前的非幂等工作或副作用。仅对可安全重放的 handler 开启重试，或在 handler 内部把重试范围收窄到真正可重试的操作。
 
 #### HybridStrategyConfig
 
@@ -1012,6 +1031,8 @@ private fun handleLoadData(intent: LoadDataIntent): Flow<MyPartialChange> = flow
                 it.updateState { copy(loading = false, data = data) }
             }
         )
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         emit(
             MyPartialChange {
@@ -1025,16 +1046,16 @@ private fun handleLoadData(intent: LoadDataIntent): Flow<MyPartialChange> = flow
 
 #### 全局重试策略
 
-全局重试策略会在 handler 抛出未捕获异常后自动重启管线订阅，以便后续 Intent 仍能正常处理。失败的 Intent 不会重放——handler 应使用 try-catch 进行 Intent 级别的错误恢复：
+当 handler Flow 收集期间抛出异常时，策略会针对该 Intent 求值。返回 `true` 会从 Flow 开头重新收集，不会重启整个 pipeline；其他并发 Intent 的 handler Flow 可以继续运行。重试前已发射的 `PartialChange` 已经应用且不会回滚，重试时会再次发射：
 
 ```kotlin
 KMvi.configure {
     copy(
-        retryPolicy = { attempt, cause ->
-            when (cause) {
-                is NetworkException -> attempt < 5 // 网络错误最多重试 5 次（attempt 从 0 开始）
-                is TimeoutException -> attempt < 2 // 超时最多重试 2 次
-                else -> false
+        retryPolicy = { intent, attempt, cause ->
+            when {
+                intent is LoadDataIntent && cause is NetworkException -> attempt < 5
+                cause is TimeoutException -> attempt < 2
+                else -> false // 交给 errorHandler
             }
         }
     )
@@ -1043,8 +1064,8 @@ KMvi.configure {
 
 #### Fatal 管线错误
 
-如果 `PartialChange.apply` 抛出异常，或 `retryPolicy` 对 handler / transformer 的未捕获异常返回
-`false`，K-MVI 会关闭 Intent 队列、记录该失败并交给 `errorHandler`。自定义 handler 可以正常
+如果 `PartialChange.apply` 抛出异常、`retryPolicy` 放弃某个 handler Flow，或自定义 transformer
+抛出异常，K-MVI 会关闭 Intent 队列、记录该失败并交给 `errorHandler`。自定义 handler 可以正常
 返回以抑制异常传播，也可以抛出异常以继续传播；无论哪种方式，Contract 都保持不可用。默认的
 `FatalErrorHandler.Rethrow` 会传播原始异常。
 
@@ -1054,65 +1075,60 @@ handler 内转换，例如使用 `withTimeoutOrNull`，不要笼统吞掉父 sco
 
 ### 测试
 
-K-MVI 的清晰架构使测试变得简单：
-
-#### 测试 Intent Handler
-
-```kotlin
-@Test
-fun `increment intent increases count`() = runTest {
-    val viewModel = MyViewModel()
-    val initialState = viewModel.stateFlow.value
-
-    viewModel.dispatch(MyIntent.Increment)
-
-    advanceUntilIdle()
-    assertEquals(initialState.count + 1, viewModel.stateFlow.value.count)
-}
-```
-
-#### 测试 State Flow
+K-MVI 的 contract pipeline 使用 `Dispatchers.Default`，而 ViewModel 的 `viewModelScope` 默认使用
+`Dispatchers.Main`。只调用 `advanceUntilIdle()` 不会自动等待真实 `Dispatchers.Default` 上的工作
+完成，因此 state 测试应使用带超时的 `first { ... }` 等待目标状态。event 测试还必须先确保
+collector 已真正订阅，因为 `eventFlow` 没有 replay。
 
 ```kotlin
-@Test
-fun `loading state changes correctly`() = runTest {
-    val viewModel = MyViewModel()
-    val states = mutableListOf<MyState>()
+@OptIn(ExperimentalCoroutinesApi::class)
+class MyViewModelTest {
+    private val mainDispatcher = UnconfinedTestDispatcher()
 
-    val job = launch {
-        viewModel.stateFlow.collect { states.add(it) }
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(mainDispatcher)
+        KMvi.configure { KMvi.Configuration() }
     }
 
-    viewModel.dispatch(LoadDataIntent)
-    advanceUntilIdle()
-
-    assertTrue(states.any { it.loading })
-    assertFalse(states.last().loading)
-
-    job.cancel()
-}
-```
-
-#### 测试 Event Flow
-
-```kotlin
-@Test
-fun `error event is emitted on failure`() = runTest {
-    val viewModel = MyViewModel()
-    val events = mutableListOf<MyEvent>()
-
-    val job = launch {
-        viewModel.eventFlow.collect { events.add(it) }
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
     }
 
-    viewModel.dispatch(FailingIntent)
-    advanceUntilIdle()
+    @Test
+    fun `increment intent increases count`() = runBlocking {
+        val viewModel = MyViewModel()
 
-    assertTrue(events.any { it is MyEvent.ShowError })
+        viewModel.dispatch(MyIntent.Increment)
 
-    job.cancel()
+        val state = withTimeout(1_000) {
+            viewModel.stateFlow.first { it.count == 1 }
+        }
+        assertEquals(1, state.count)
+    }
+
+    @Test
+    fun `error event is emitted on failure`() = runBlocking {
+        val viewModel = MyViewModel()
+        val event = async {
+            withTimeout(1_000) {
+                viewModel.eventFlow.first { it is MyEvent.ShowError }
+            }
+        }
+
+        // 给 event collector 真正订阅的机会；eventFlow 无 replay。
+        yield()
+
+        viewModel.dispatch(FailingIntent)
+        assertTrue(event.await() is MyEvent.ShowError)
+    }
 }
 ```
+
+这里的 `yield()` 是示例中的轻量同步点。如果 event 分支可能被其他工作延迟，应使用显式的
+“collector ready”信号或 `StateFlow` 确认，不要依赖时间窗口。需要收集多个 state 值时同理，
+使用带超时的等待或受控测试 dispatcher。
 
 ### 自定义 Logger
 
@@ -1207,6 +1223,8 @@ private fun handleSave(intent: SaveIntent): Flow<PartialChange> = flow {
                     .withEvent(Event.SaveSuccess)
             }
         )
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         emit(
             PartialChange {
@@ -1265,12 +1283,13 @@ collectWhole { state ->
 
 ## R8 / ProGuard
 
-`core` AAR 会随包提供 K-MVI public API 与标记子类型相关的 consumer R8 规则。如果你的应用启用
-R8 aggressive shrinking，请确保自己的 `Intent`、`State`、`Event`、`PartialChange`
-具体类型保持可达；这些类型会用于精确类匹配的 handler 查找和按类型过滤的事件收集。
+`core` AAR 会随包携带 `consumer-rules.pro`，但该文件目前只有说明性注释，没有提供任何 keep
+指令。正常的 handler 路由、分组和类型事件收集使用直接的 `Class`/`KClass` 引用和 identity
+检查，而不是基于名称的反射，因此普通使用不需要额外的 consumer keep rules。R8 可以正常
+shrink、optimize 和 obfuscate 库与应用的 MVI 类型。
 
-对于应用自身的反射，请添加自己的 keep 规则。示例 app 的 ViewBinding delegate 已通过显式传入
-生成的 binding factory 引用来避免反射。
+只有应用自身通过反射、序列化、JNI 等方式访问某些类型时，才需要为这些类型添加自己的 keep
+规则。示例 app 的 ViewBinding delegate 已通过显式传入生成的 binding factory 引用来避免反射。
 
 ## 环境要求
 
@@ -1288,7 +1307,7 @@ K-MVI 的依赖极少：
 
 ## 贡献
 
-欢迎贡献。请查看 [CONTRIBUTING.md](CONTRIBUTING.md) 了解本地环境、测试和 Pull Request 要求。
+欢迎贡献。请在 [GitHub](https://github.com/ccolorcat/k-mvi) 上提交 issue 或 pull request。
 
 ## 许可协议
 

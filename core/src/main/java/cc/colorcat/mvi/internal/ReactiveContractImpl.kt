@@ -79,9 +79,10 @@ import kotlinx.coroutines.flow.stateIn
  * ```
  *
  * **intentsChannel** is the public dispatch mailbox. It is created from
- * [ContractConfig.intentQueue],
- * preserving the native [Channel] semantics for special constants such as [Channel.RENDEZVOUS],
- * [Channel.CONFLATED], [Channel.BUFFERED], and [Channel.UNLIMITED].
+ * [ContractConfig.intentQueue]. Named channel constants retain their native Kotlinx behavior only
+ * where Kotlinx supports it for the configured overflow policy: in particular,
+ * [Channel.BUFFERED] and [Channel.RENDEZVOUS] are materialized with effective capacity `1` when
+ * the overflow policy is not [BufferOverflow.SUSPEND].
  *
  * **snapshot buffer** is the result of operator fusion: adjacent `flowOn` and `buffer` operators
  * are merged by the framework (`ChannelFlow.fuse()`) into a single channel regardless of
@@ -397,11 +398,11 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
 
 
 /**
- * Strategy-based implementation of [ReactiveContract] with dynamic handler registration.
+ * Strategy-based implementation of [ReactiveContract].
  *
  * This class extends [CoreReactiveContract] with:
  * - Support for [HandleStrategy] (CONCURRENT, SEQUENTIAL, HYBRID)
- * - Dynamic intent handler registration via [IntentHandlerRegistry]
+ * - Handler registration through the public `ViewModel.contract(...) { ... }` setup DSL
  * - Fallback to a default handler for unregistered intent types
  *
  * ## Dual Constructor Pattern
@@ -413,22 +414,21 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
  *
  * ## Handler Management
  *
- * Intent handlers can be dynamically registered/unregistered using [setupIntentHandlers]:
+ * Intent handlers are registered through the public setup DSL exposed by
+ * `ViewModel.contract(...)`. The internal [setupIntentHandlers] method is only the implementation
+ * hook used by that public API:
  *
  * ```kotlin
- * contract.setupIntentHandlers {
- *     // Single PartialChange — concise reified form
+ * private val contract by contract(initState = MyState()) {
  *     register<LoadDataIntent> { intent ->
  *         Mvi.PartialChange { snapshot ->
  *             snapshot.updateState { copy(loading = true) }
  *         }
  *     }
- *
- *     // Flow of changes — reified form, SAM-converted to IntentHandler
  *     register<RefreshIntent> { intent ->
  *         flow {
- *             emit(Mvi.PartialChange { ... })
- *             emit(Mvi.PartialChange { ... })
+ *             emit(Mvi.PartialChange { it.updateState { copy(loading = true) } })
+ *             // ...
  *         }
  *     }
  * }
@@ -501,35 +501,21 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
     )
 
     /**
-     * Sets up intent handlers using a DSL-style configuration.
+     * Internal implementation hook for the public `ViewModel.contract(...)` setup DSL.
      *
-     * This method provides a convenient way to register multiple handlers at once.
-     * Handlers can be registered or unregistered dynamically at any time.
-     *
-     * ## Example
+     * Application code does not call this method directly. It configures handlers through the
+     * setup lambda when constructing the contract:
      *
      * ```kotlin
-     * contract.setupIntentHandlers {
-     *     // Register simple handler
+     * private val contract by contract(initState = MyState()) {
      *     register<SimpleIntent> { intent ->
-     *         Mvi.PartialChange { snapshot ->
-     *             snapshot.updateState { copy(value = intent.value) }
-     *         }
+     *         Mvi.PartialChange { it.updateState { copy(value = intent.value) } }
      *     }
-     *
-     *     // Register complex handler
-     *     register<ComplexIntent> { intent ->
-     *         flow {
-     *             emit(Mvi.PartialChange { it.updateState { copy(loading = true) } })
-     *             val result = doSomething(intent)
-     *             emit(Mvi.PartialChange { it.updateState { copy(loading = false, data = result) } })
-     *         }
-     *     }
-     *
-     *     // Unregister if needed
-     *     unregister<OldIntent>()
      * }
      * ```
+     *
+     * The setup block runs when the lazy contract is first created. The resulting handler registry
+     * is internal to the contract implementation.
      *
      * @param setup A lambda with [IntentHandlerScope] receiver that configures the intent handlers
      * @see IntentHandlerScope

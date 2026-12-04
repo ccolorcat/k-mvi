@@ -54,7 +54,8 @@ import kotlinx.coroutines.flow.StateFlow
  *   UI should render based on this state. State is retained and replayed to new collectors.
  *
  * - **Event** [[eventFlow]]: Represents one-time side effects (toasts, navigation, etc.).
- *   Events are consumed once and not retained. No replay for new collectors.
+ *   Events are broadcast to every active collector, are not retained, and have no replay for
+ *   new collectors. There is no global acknowledgement or exactly-once consumption guarantee.
  *
  * ## Relationship with ReactiveContract
  *
@@ -102,10 +103,10 @@ interface Contract<S : Mvi.State, E : Mvi.Event> {
      * and delivery is best-effort; this flow is not a reliable command or message queue.
      *
      * ## Characteristics
-     * - **Hot**: Shared among collectors
+     * - **Hot broadcast**: Shared among collectors; each active collector receives each delivered event
      * - **No state**: Doesn't retain values
      * - **No replay**: Late collectors don't receive past events
-     * - **One-time**: Each event should be consumed once
+     * - **No global consumption/ack**: The same event can reach multiple active collectors
      * - **Best-effort**: Events may be dropped when there is no collector or the pipeline is congested
      *
      * ## Collection Pattern

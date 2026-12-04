@@ -22,7 +22,7 @@ Coroutines and Flow.
 
 ✅ **Testable**: Clear separation of concerns makes unit testing straightforward
 
-✅ **Production Ready**: Includes retry policies, fatal error hooks, R8 rules, and logging
+✅ **Production Ready**: Includes retry policies, fatal error hooks, R8-safe type routing, and logging
 
 ## Table of Contents
 
@@ -71,7 +71,7 @@ sealed interface CounterContract {
         val countText: String get() = count.toString()
     }
 
-    // Event: one-time side effects, consumed exactly once
+    // Event: one-time side effects, best-effort broadcast to active collectors (no replay)
     sealed interface Event : Mvi.Event {
         data class ShowToast(val message: CharSequence) : Event
     }
@@ -105,7 +105,9 @@ class CounterViewModel : ViewModel() {
 
     fun dispatch(intent: Intent) = contract.dispatch(intent)
 
-    // Decide INSIDE the change. Concise, and fine while the branch is a trivial guard.
+    // State-dependent decisions belong inside apply(old), where old.state is the freshest
+    // accumulated snapshot. Do not read stateFlow.value here: stateFlow is published
+    // asynchronously and may still hold an older value, even with the SEQUENTIAL strategy.
     private fun handleIncrement(intent: Intent.Increment) = PartialChange { old ->
         if (old.state.count == COUNT_MAX) {
             old.withEvent(Event.ShowToast("Already reached $COUNT_MAX"))
@@ -114,12 +116,11 @@ class CounterViewModel : ViewModel() {
         }
     }
 
-    // Decide IN THE HANDLER, so each PartialChange stays minimal — it only updates the snapshot.
-    private fun handleDecrement(intent: Intent.Decrement): PartialChange {
-        return if (stateFlow.value.count == COUNT_MIN) {
-            PartialChange { it.withEvent(Event.ShowToast("Already reached $COUNT_MIN")) }
+    private fun handleDecrement(intent: Intent.Decrement) = PartialChange { old ->
+        if (old.state.count == COUNT_MIN) {
+            old.withEvent(Event.ShowToast("Already reached $COUNT_MIN"))
         } else {
-            PartialChange { it.updateState { copy(count = count - 1) } }
+            old.updateState { copy(count = count - 1) }
         }
     }
 
@@ -131,6 +132,8 @@ class CounterViewModel : ViewModel() {
             emit(PartialChange {
                 it.updateWith(Event.ShowToast("Reset successfully")) { copy(count = 0) }
             })
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emit(PartialChange { it.withEvent(Event.ShowToast("Reset failed")) })
         } finally {
@@ -140,10 +143,11 @@ class CounterViewModel : ViewModel() {
 }
 ```
 
-> The two synchronous handlers are written differently on purpose. A `PartialChange` runs inside the
-> state accumulator and should stay tiny — its only job is to update the snapshot. So as branching
-> grows, prefer deciding in the handler (`handleDecrement`) over branching inside the change
-> (`handleIncrement`). See `CounterViewModel` in the [`app`](app/) module for the fully-commented version.
+> A `PartialChange` runs inside the state accumulator and should stay tiny — its job is to
+> migrate the snapshot. State-dependent decisions should use `old.state` inside `apply`, not
+> `stateFlow.value` in the handler body: `stateFlow` is an asynchronously published observation
+> stream, not a synchronous view of the reducer's current snapshot. See `CounterViewModel` in the
+> [`app`](app/) module for the fully-commented version.
 
 ### 3. Connect to UI (Activity/Fragment)
 
@@ -289,9 +293,11 @@ viewModel.stateFlow.collectState(viewLifecycleOwner) {
 #### 3. Event
 
 The **transient** part of a frame — a one-time side effect that does **not** belong in State: showing
-a toast/snackbar, navigation, triggering an animation. An event is fleeting: it lives in **exactly one
-frame**, is delivered to an active collector (or dropped if none is listening), and is **cleared or
-replaced** the moment the next frame is produced.
+a toast/snackbar, navigation, triggering an animation. An event is intended to be attached to one frame:
+it is broadcast to active collectors on a best-effort basis (or dropped if none is listening), and the
+reducer should clear or replace it when producing the next frame. `updateState` clears it;
+`withEvent` / `updateWith` attach or replace it. The framework does not automatically clear an event
+from an arbitrary Snapshot returned by a custom `PartialChange`.
 
 ```kotlin
 sealed interface Event : Mvi.Event {
@@ -315,8 +321,9 @@ One immutable **frame**: `state: S` plus an optional `event: E?`. You never muta
 - `updateWith(Event.ShowToast("Synced")) { copy(count = 0) }` — change state **and** attach an event
   in the same frame.
 
-`updateState` clearing the event is intentional and load-bearing: an event must live in only one
-frame, otherwise it would be re-delivered on every later frame.
+`updateState` clearing the event is intentional: an event should survive only one frame, otherwise it
+can be re-delivered on later frames. Because the framework does not inspect or rewrite a custom
+`PartialChange` result, reducers must not intentionally carry the same event across snapshots.
 
 #### 5. PartialChange
 
@@ -348,7 +355,7 @@ flow {
 The read-only interface exposed to the UI:
 
 - `stateFlow: StateFlow<S>`: Hot flow of state changes
-- `eventFlow: Flow<E>`: Best-effort flow of one-time, time-sensitive UI events
+- `eventFlow: Flow<E>`: Best-effort broadcast of one-time, time-sensitive UI events (no replay)
 
 #### 7. ReactiveContract
 
@@ -397,8 +404,8 @@ Combines both approaches:
 All groups share one routing coroutine. If one group fills its channel, later intents for every group
 wait until that group has capacity. Throttle high-frequency sources and prevent duplicate submissions
 before increasing `groupChannelCapacity`; reserve `Channel.UNLIMITED` for externally bounded traffic.
-See [HYBRID grouping and backpressure](docs/hybrid-grouping-and-backpressure.md) for the complete
-grouping guide, overload playbook, and diagnostic-log behavior.
+See [HYBRID](#3-hybrid-recommended) and [HybridStrategyConfig](#hybridstrategyconfig) below for
+grouping, backpressure, and diagnostic-log behavior.
 
 ##### Global Configuration (Application-wide)
 
@@ -518,6 +525,8 @@ class MyViewModel : ViewModel() {
                 repository.loadData(intent.id)
             }
             emit(MyPartialChange { it.updateState { copy(loading = false, data = data) } })
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             emit(
                 MyPartialChange {
@@ -840,13 +849,18 @@ viewModel.eventFlow.collectEvent(viewLifecycleOwner) {
 }
 ```
 
-> `eventFlow` is a best-effort UI-effect stream, not a reliable command queue. Events are not replayed:
-> they are lost without an active collector. With an active collector, a producer burst can still fill
-> the event branch's bounded `DROP_OLDEST` buffer or the upstream snapshot buffer; the event branch keeps
-> the newest pending events and drops older ones. Subscribe before dispatching event-producing intents
-> and keep collectors lightweight—avoid blocking I/O or long-running work. Put outcomes that must not be
-> lost in `stateFlow` with explicit acknowledgement, or use a durable queue when they must survive
-> lifecycle gaps or process death.
+> `eventFlow` is a best-effort broadcast, not a reliable command queue. It has no replay: events are
+> lost without an active collector, and every active collector receives a delivered event (there is no
+> global ack/consume guarantee). With an active collector, a producer burst can still fill the event
+> branch's bounded `DROP_OLDEST` buffer or the upstream snapshot buffer; the event branch keeps the
+> newest pending events and drops older ones.
+>
+> Lifecycle state matters: `collectEvent` registers an observer, but actual collection starts only when
+> the owner reaches the requested `Lifecycle.State` (default `STARTED`). Calling it in `onViewCreated`
+> does not make the event branch active yet. Subscribe before dispatch **and wait until the collection
+> is active**; for initial event-producing intents, dispatch after `STARTED`/`RESUMED`, or model a
+> result that must not be lost as acknowledged state. Keep collectors lightweight. Put outcomes that
+> must survive lifecycle gaps or process death in state or a durable queue.
 
 ### Converting UI Events to Intents
 
@@ -884,7 +898,7 @@ double-clicks:
 button.doOnClick {
     trySend(SubmitIntent).onFailure { /* report or accept the drop */ }
 }
-    .debounceLeading(500) // Ignore clicks within 500ms of the first click
+    .debounceLeading(500) // Sliding window: every event resets the 500ms gap requirement
     .launchWithLifecycle(viewLifecycleOwner) { viewModel.dispatch(it) }
 ```
 
@@ -975,7 +989,12 @@ Within `ContractConfig`, `intentQueue` configures the dispatch entry queue for e
 
 Allowed capacities are `Channel.BUFFERED`, `Channel.CONFLATED`, `Channel.RENDEZVOUS`, and any
 positive `Int` (including `Channel.UNLIMITED`). The default `BufferOverflow.SUSPEND` is recommended
-for most business intents because it gives the clearest result semantics:
+for most business intents because it gives the clearest result semantics.
+
+> **Capacity caveat:** with a non-`SUSPEND` overflow policy, Kotlinx materializes
+> `Channel.BUFFERED` and `Channel.RENDEZVOUS` as a channel with effective capacity `1`, not as the
+> runtime-default buffered channel or a true rendezvous channel. Use `SUSPEND` with those constants
+> when their documented buffering behavior is required.
 
 - Bounded capacity or `Channel.BUFFERED` + `SUSPEND`: `Submitted` means the intent entered the queue
   or was received by the pipeline; if the queue is full, dispatch returns `Full`.
@@ -1151,6 +1170,8 @@ private fun handleLoadData(intent: LoadDataIntent): Flow<MyPartialChange> = flow
                 it.updateState { copy(loading = false, data = data) }
             }
         )
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         emit(
             MyPartialChange {
@@ -1203,65 +1224,61 @@ swallowing parent-scope cancellation.
 
 ### Testing
 
-K-MVI's clean architecture makes testing straightforward:
-
-#### Testing Intent Handlers
-
-```kotlin
-@Test
-fun `increment intent increases count`() = runTest {
-    val viewModel = MyViewModel()
-    val initialState = viewModel.stateFlow.value
-
-    viewModel.dispatch(MyIntent.Increment)
-
-    advanceUntilIdle()
-    assertEquals(initialState.count + 1, viewModel.stateFlow.value.count)
-}
-```
-
-#### Testing State Flow
+K-MVI's clean architecture makes testing straightforward, but the contract pipeline uses
+`Dispatchers.Default` and the contract's `viewModelScope` uses `Dispatchers.Main`. A test that only
+calls `advanceUntilIdle()` does not automatically wait for real `Dispatchers.Default` work, so state
+tests should wait for the expected state with a timeout. Event tests must additionally ensure the
+collector has actually subscribed before dispatching because `eventFlow` has no replay.
 
 ```kotlin
-@Test
-fun `loading state changes correctly`() = runTest {
-    val viewModel = MyViewModel()
-    val states = mutableListOf<MyState>()
+@OptIn(ExperimentalCoroutinesApi::class)
+class MyViewModelTest {
+    private val mainDispatcher = UnconfinedTestDispatcher()
 
-    val job = launch {
-        viewModel.stateFlow.collect { states.add(it) }
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(mainDispatcher)
+        KMvi.configure { KMvi.Configuration() }
     }
 
-    viewModel.dispatch(LoadDataIntent)
-    advanceUntilIdle()
-
-    assertTrue(states.any { it.loading })
-    assertFalse(states.last().loading)
-
-    job.cancel()
-}
-```
-
-#### Testing Event Flow
-
-```kotlin
-@Test
-fun `error event is emitted on failure`() = runTest {
-    val viewModel = MyViewModel()
-    val events = mutableListOf<MyEvent>()
-
-    val job = launch {
-        viewModel.eventFlow.collect { events.add(it) }
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
     }
 
-    viewModel.dispatch(FailingIntent)
-    advanceUntilIdle()
+    @Test
+    fun `increment intent increases count`() = runBlocking {
+        val viewModel = MyViewModel()
 
-    assertTrue(events.any { it is MyEvent.ShowError })
+        viewModel.dispatch(MyIntent.Increment)
 
-    job.cancel()
+        val state = withTimeout(1_000) {
+            viewModel.stateFlow.first { it.count == 1 }
+        }
+        assertEquals(1, state.count)
+    }
+
+    @Test
+    fun `error event is emitted on failure`() = runBlocking {
+        val viewModel = MyViewModel()
+        val event = async {
+            withTimeout(1_000) {
+                viewModel.eventFlow.first { it is MyEvent.ShowError }
+            }
+        }
+
+        // Let the event collector subscribe before dispatching a no-replay event.
+        yield()
+
+        viewModel.dispatch(FailingIntent)
+        assertTrue(event.await() is MyEvent.ShowError)
+    }
 }
 ```
+
+The `yield()` is a lightweight synchronization point for this illustrative test. If the event branch
+can be delayed by other work, use an explicit "collector ready" signal or a `StateFlow` acknowledgement
+instead of relying on timing. The same timeout pattern applies when collecting multiple state values.
 
 ### Custom Logger
 
@@ -1356,6 +1373,8 @@ private fun handleSave(intent: SaveIntent): Flow<PartialChange> = flow {
                     .withEvent(Event.SaveSuccess)
             }
         )
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         emit(
             PartialChange {
@@ -1439,8 +1458,8 @@ K-MVI has minimal dependencies:
 
 ## Contributing
 
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, tests, and pull
-request guidelines.
+Contributions are welcome. Please open an issue or pull request on
+[GitHub](https://github.com/ccolorcat/k-mvi).
 
 ## License
 

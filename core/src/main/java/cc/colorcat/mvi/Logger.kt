@@ -74,8 +74,14 @@ fun interface Logger {
          * Creates a default Logger implementation with priority-based filtering.
          *
          * The returned Logger is thread-safe and stateless, so it can be safely
-         * used concurrently from multiple threads without synchronization. Long messages and
-         * formatted stack traces are split across Logcat entries to avoid payload truncation.
+         * used concurrently from multiple threads without synchronization.
+         *
+         * ## Logcat payload behavior
+         *
+         * For [VERBOSE], [DEBUG], [INFO], [WARN], and [ERROR], the fully formatted message and
+         * stack trace are passed to the corresponding `android.util.Log` method as one payload;
+         * Android Logcat may truncate very long entries. [ASSERT] and unknown priorities are split
+         * with [chunkForLogcat] and written through `Log.println`.
          *
          * @param threshold The minimum priority level to log (default: WARN).
          *                  Messages below this level will be ignored.
