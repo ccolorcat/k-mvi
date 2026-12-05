@@ -4,21 +4,10 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 
 /**
- * Validates channel-like buffer configuration for K-MVI queue configs.
+ * Validates channel capacity and overflow settings.
  *
- * Supported capacity values:
- * - [Channel.BUFFERED] (`-2`): with [BufferOverflow.SUSPEND], uses the coroutines default
- *   buffered capacity at runtime. With any other overflow policy, Kotlinx materializes this as a
- *   channel with effective capacity `1`.
- * - [Channel.CONFLATED] (`-1`): conflated channel; requires [BufferOverflow.SUSPEND].
- * - [Channel.RENDEZVOUS] (`0`): with [BufferOverflow.SUSPEND], has no buffer and the sender and
- *   receiver rendezvous. With any other overflow policy, Kotlinx materializes this as a channel
- *   with effective capacity `1`.
- * - Any positive `Int` (`> 0`), including [Channel.UNLIMITED] ([Int.MAX_VALUE]).
- *
- * [Channel.CONFLATED] already defines conflation semantics internally and only supports
- * [BufferOverflow.SUSPEND]. Other supported capacities accept any [BufferOverflow], but the
- * effective capacity caveat for [Channel.BUFFERED] and [Channel.RENDEZVOUS] above still applies.
+ * BUFFERED/RENDEZVOUS with a non-SUSPEND overflow materialize as capacity 1; CONFLATED requires
+ * SUSPEND.
  */
 internal fun requireSupportedChannelConfig(
     name: String,
