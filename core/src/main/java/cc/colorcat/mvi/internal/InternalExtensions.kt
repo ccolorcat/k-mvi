@@ -8,7 +8,9 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -99,16 +101,19 @@ private fun Int.percentageFloor(percent: Int): Int =
 /**
  * Groups intents by tag, emitting one inner Flow per active tag.
  *
- * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
- * routing coroutine, so a full group channel blocks routing for every group. The caller must
- * flatten the outer Flow with high concurrency, for example `flattenMerge(Int.MAX_VALUE)`.
+ * A group remains registered while its inner Flow is active and is removed once that Flow
+ * completes. Equal tags are processed sequentially; different tags may run in parallel. All
+ * groups share one routing coroutine, so a full group channel blocks routing for every group.
+ * The caller must flatten the outer Flow with high concurrency, for example
+ * `flattenMerge(Int.MAX_VALUE)`.
  */
 internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
     config: HybridStrategyConfig,
     tagSelector: (I) -> Any,
     handler: Flow<I>.(tag: Any) -> Flow<R>,
 ): Flow<Flow<R>> = flow {
-    val activeGroups = linkedMapOf<Any, GroupChannel<I>>()
+    // Both the routing coroutine and completed group flows mutate this map.
+    val activeGroups = ConcurrentHashMap<Any, GroupChannel<I>>()
     var cause: Throwable? = null
     var nextWarningThreshold = config.groupCountWarningThreshold
 
@@ -129,11 +134,19 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
         }
     }
 
-    // Register before emit so a suspended emit still leaves the group discoverable.
     suspend fun openGroup(tag: Any): GroupChannel<I> {
         val group = GroupChannel<I>(tag, config.groupChannelCapacity)
         activeGroups[tag] = group
-        emit(group.channel.consumeAsFlow().onEach { group.onConsumed() }.handler(tag))
+        val groupFlow = group.channel.consumeAsFlow()
+            .onEach { group.onConsumed() }
+            .handler(tag)
+            .onCompletion {
+                // The group can no longer accept intents once its handler Flow completes.
+                // Remove only this exact registration so a concurrently opened replacement
+                // for the same tag is never removed.
+                activeGroups.remove(tag, group)
+            }
+        emit(groupFlow)
         warnIfGroupCountHigh(tag)
         return group
     }
@@ -146,8 +159,11 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
             val group = if (existingGroup == null || existingGroup.isClosedForSend) {
                 // Remove the stale entry first so openGroup writes a clean new mapping.
                 if (existingGroup != null) {
-                    activeGroups.remove(tag)
-                    logger.w(TAG) { "Stale channel detected for group ${tag.tagLabel}, reopening." }
+                    // Completion cleanup may already have removed it. Only log when this
+                    // routing path actually removed the stale registration.
+                    if (activeGroups.remove(tag, existingGroup)) {
+                        logger.w(TAG) { "Stale channel detected for group ${tag.tagLabel}, reopening." }
+                    }
                 }
                 openGroup(tag)
             } else {

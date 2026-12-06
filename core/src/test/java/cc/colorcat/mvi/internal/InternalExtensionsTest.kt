@@ -11,10 +11,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flattenMerge
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -153,6 +153,42 @@ class InternalExtensionsTest {
         assertTrue(
             warnings[1].contains("openedTag=tag(type=java.lang.String, hash=${Integer.toHexString("d".hashCode())})"),
         )
+    }
+
+    @Test
+    fun `groupHandle removes completed groups from active count`() = runBlocking {
+        val firstGroupCollected = CompletableDeferred<Unit>()
+        val groupFlows = Channel<Flow<Int>>(Channel.UNLIMITED)
+
+        val routing = launch {
+            try {
+                flow {
+                    emit(TaggedIntent("first", 1))
+                    firstGroupCollected.await()
+                    emit(TaggedIntent("second", 2))
+                }.groupHandle(
+                    config = HybridStrategyConfig(
+                        groupChannelCapacity = Channel.BUFFERED,
+                        groupCountWarningThreshold = 2,
+                    ),
+                    tagSelector = { it.tag },
+                ) {
+                    map { it.id }.take(1)
+                }.collect { groupFlows.send(it) }
+            } finally {
+                groupFlows.close()
+            }
+        }
+
+        val results = mutableListOf<Int>()
+        for (groupFlow in groupFlows) {
+            results += groupFlow.toList()
+            if (results.size == 1) firstGroupCollected.complete(Unit)
+        }
+        routing.join()
+
+        assertEquals(listOf(1, 2), results)
+        assertTrue(logs.messages(Logger.WARN).none { it.contains("active groups reached") })
     }
 
     @OptIn(FlowPreview::class)
@@ -552,37 +588,42 @@ class InternalExtensionsTest {
         assertTrue(monitoringWarnings().isEmpty())
     }
 
-    @OptIn(FlowPreview::class)
     @Test
-    fun `groupHandle reopens stale group channel`() = runBlocking {
-        val firstGroupClosed = CompletableDeferred<Unit>()
+    fun `groupHandle creates a new group after the previous handler completes`() = runBlocking {
+        val firstGroupCollected = CompletableDeferred<Unit>()
+        val groupFlows = Channel<Flow<Int>>(Channel.UNLIMITED)
         val openedGroups = AtomicInteger()
 
-        val results = flow {
-            emit(TaggedIntent("raw-sensitive-group", 1))
-            firstGroupClosed.await()
-            emit(TaggedIntent("raw-sensitive-group", 2))
-        }.groupHandle(
-            config = HybridStrategyConfig(
-                groupChannelCapacity = 2,
-                groupCountWarningThreshold = Int.MAX_VALUE,
-            ),
-            tagSelector = { it.tag },
-        ) {
-            val groupNumber = openedGroups.incrementAndGet()
-            map { it.id }
-                .take(1)
-                .onCompletion {
-                    if (groupNumber == 1) firstGroupClosed.complete(Unit)
-                }
-        }.flattenMerge(Int.MAX_VALUE).toList()
+        val routing = launch {
+            try {
+                flow {
+                    emit(TaggedIntent("same-tag", 1))
+                    firstGroupCollected.await()
+                    emit(TaggedIntent("same-tag", 2))
+                }.groupHandle(
+                    config = HybridStrategyConfig(
+                        groupChannelCapacity = 2,
+                        groupCountWarningThreshold = Int.MAX_VALUE,
+                    ),
+                    tagSelector = { it.tag },
+                ) {
+                    openedGroups.incrementAndGet()
+                    map { it.id }.take(1)
+                }.collect { groupFlows.send(it) }
+            } finally {
+                groupFlows.close()
+            }
+        }
+
+        val results = mutableListOf<Int>()
+        for (groupFlow in groupFlows) {
+            results += groupFlow.toList()
+            if (results.size == 1) firstGroupCollected.complete(Unit)
+        }
+        routing.join()
 
         assertEquals(listOf(1, 2), results)
         assertEquals(2, openedGroups.get())
-        val warnings = logs.messages(Logger.WARN).filter { it.contains("Stale channel detected") }
-        assertEquals(1, warnings.size)
-        assertTrue(warnings.single().contains("tag(type=java.lang.String"))
-        assertFalse(warnings.single().contains("raw-sensitive-group"))
     }
 
     @OptIn(FlowPreview::class)
