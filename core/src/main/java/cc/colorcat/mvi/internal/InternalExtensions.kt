@@ -17,34 +17,9 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-private val Any.typeName: String
-    get() = this::class.qualifiedName ?: javaClass.name
-
-/**
- * Class-only diagnostic name for logs. Never includes intent field data.
- */
-internal val Mvi.Intent.diagnosticName: String
-    get() = typeName
-
-private const val FALLBACK_BUFFERED_CHANNEL_CAPACITY = 64
 private const val GROUP_CAPACITY_WARNING_PERCENT = 80
 private const val GROUP_CAPACITY_WARNING_RESET_PERCENT = 50
 private const val PERCENT_BASE = 100
-
-/**
- * Resolves the capacity used by [Channel.BUFFERED] for diagnostics.
- *
- * kotlinx.coroutines reads [Channel.DEFAULT_BUFFER_PROPERTY_NAME] once when its channel factory
- * initializes and fails if the value is invalid or outside `1 until Channel.UNLIMITED`. This
- * resolver instead falls back to 64 so diagnostics can never introduce an additional failure.
- * The property must be set before the JVM creates channels for both values to match.
- */
-internal fun resolveBufferedChannelCapacity(propertyValue: String?): Int {
-    return propertyValue
-        ?.toIntOrNull()
-        ?.takeIf { it in 1 until Channel.UNLIMITED }
-        ?: FALLBACK_BUFFERED_CHANNEL_CAPACITY
-}
 
 /**
  * Whether closing the group channel represents recoverable group completion rather than failure.
@@ -313,11 +288,11 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandleWithHook(
                         }
 
                         closeCause.isRecoverableGroupCloseCause() -> logger.d(TAG) {
-                            "Group flow aborted and was removed: ${tag.tagLabel}, cause=${closeCause.typeName}"
+                            "Group flow aborted and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticTypeName}"
                         }
 
                         else -> logger.d(TAG) {
-                            "Group flow failed and was removed: ${tag.tagLabel}, cause=${closeCause.typeName}"
+                            "Group flow failed and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticTypeName}"
                         }
                     }
                 }

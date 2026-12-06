@@ -1,7 +1,10 @@
 package cc.colorcat.mvi.internal
 
+import cc.colorcat.mvi.Mvi
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+
+private const val FALLBACK_BUFFERED_CHANNEL_CAPACITY = 64
 
 /**
  * Validates channel capacity and overflow settings.
@@ -29,3 +32,30 @@ internal fun requireSupportedChannelConfig(
  */
 internal val Any.tagLabel: String
     get() = "tag(type=${javaClass.name}, hash=${Integer.toHexString(hashCode())})"
+
+/**
+ * Class-only diagnostic type name. Never includes instance field data.
+ */
+internal val Any.diagnosticTypeName: String
+    get() = this::class.qualifiedName ?: javaClass.name
+
+/**
+ * Class-only diagnostic name for logs. Never includes intent field data.
+ */
+internal val Mvi.Intent.diagnosticName: String
+    get() = diagnosticTypeName
+
+/**
+ * Resolves the capacity used by [Channel.BUFFERED] for diagnostics.
+ *
+ * kotlinx.coroutines reads [Channel.DEFAULT_BUFFER_PROPERTY_NAME] once when its channel factory
+ * initializes and fails if the value is invalid or outside `1 until Channel.UNLIMITED`. This
+ * resolver instead falls back to 64 so diagnostics can never introduce an additional failure.
+ * The property must be set before the JVM creates channels for both values to match.
+ */
+internal fun resolveBufferedChannelCapacity(propertyValue: String?): Int {
+    return propertyValue
+        ?.toIntOrNull()
+        ?.takeIf { it in 1 until Channel.UNLIMITED }
+        ?: FALLBACK_BUFFERED_CHANNEL_CAPACITY
+}
