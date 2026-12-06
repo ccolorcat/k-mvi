@@ -659,6 +659,33 @@ class InternalExtensionsTest {
 
     @OptIn(FlowPreview::class)
     @Test
+    fun `groupHandle propagates group handler failure`() {
+        val expected = IllegalStateException("handler exploded")
+
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                flow {
+                    emit(TaggedIntent("handler-error", 1))
+                }.groupHandle(
+                    config = HybridStrategyConfig(
+                        groupChannelCapacity = 1,
+                        groupCountWarningThreshold = Int.MAX_VALUE,
+                    ),
+                    tagSelector = { it.tag },
+                ) {
+                    map { intent ->
+                        if (intent.id == 1) throw expected
+                        intent.id
+                    }
+                }.flattenMerge(Int.MAX_VALUE).toList()
+            }
+        }
+
+        assertSame(expected, thrown)
+    }
+
+    @OptIn(FlowPreview::class)
+    @Test
     fun `groupHandle cancellation does not log failure`() = runBlocking {
         val upstreamWaiting = CompletableDeferred<Unit>()
 

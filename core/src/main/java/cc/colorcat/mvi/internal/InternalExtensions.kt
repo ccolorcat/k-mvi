@@ -5,6 +5,9 @@ import cc.colorcat.mvi.Mvi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.flow
@@ -102,10 +105,11 @@ private fun Int.percentageFloor(percent: Int): Int =
  * Groups intents by tag, emitting one inner Flow per active tag.
  *
  * A group remains registered while its inner Flow is active and is removed once that Flow
- * completes. Equal tags are processed sequentially; different tags may run in parallel. All
- * groups share one routing coroutine, so a full group channel blocks routing for every group.
- * The caller must flatten the outer Flow with high concurrency, for example
- * `flattenMerge(Int.MAX_VALUE)`.
+ * completes. If a group closes between channel lookup and send, a fresh group is opened and the
+ * intent is retried once; if the replacement closes before accepting it, groupHandle fails.
+ * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
+ * routing coroutine, so a full group channel blocks routing for every group. The caller must
+ * flatten the outer Flow with high concurrency, for example `flattenMerge(Int.MAX_VALUE)`.
  */
 internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
     config: HybridStrategyConfig,
@@ -134,6 +138,14 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
         }
     }
 
+    fun removeStaleGroup(tag: Any, group: GroupChannel<I>) {
+        // Completion cleanup may already have removed it. Only log when this routing path
+        // actually removed the stale registration.
+        if (activeGroups.remove(tag, group)) {
+            logger.w(TAG) { "Stale channel detected for group ${tag.tagLabel}, reopening." }
+        }
+    }
+
     suspend fun openGroup(tag: Any): GroupChannel<I> {
         val group = GroupChannel<I>(tag, config.groupChannelCapacity)
         activeGroups[tag] = group
@@ -151,42 +163,79 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
         return group
     }
 
+    suspend fun sendIntent(tag: Any, initialGroup: GroupChannel<I>, intent: I) {
+        var group = initialGroup
+        var retried = false
+
+        while (true) {
+            // Try a non-blocking send first so a full channel can be diagnosed before suspending.
+            val result = group.channel.trySend(intent)
+            when {
+                result.isSuccess -> {
+                    group.onBuffered()
+                    return
+                }
+
+                result.isClosed -> {
+                    // A closed result can be caused by normal completion or by cancellation/failure.
+                    // Only reopen for a previously active group that ended normally.
+                    currentCoroutineContext().ensureActive()
+                    val closeCause = result.exceptionOrNull()
+                    if (closeCause != null && closeCause !is ClosedSendChannelException) {
+                        throw closeCause
+                    }
+                    if (retried) {
+                        throw IllegalStateException(
+                            "Group handler for tag ${tag.tagLabel} completed before accepting intent",
+                            closeCause,
+                        )
+                    }
+                    retried = true
+                    removeStaleGroup(tag, group)
+                    group = openGroup(tag)
+                }
+
+                else -> {
+                    group.onWillSuspend()
+                    try {
+                        group.channel.send(intent)
+                        group.onBuffered()
+                        return
+                    } catch (e: ClosedSendChannelException) {
+                        // The channel closed after trySend reported capacity was available.
+                        currentCoroutineContext().ensureActive()
+                        if (retried) {
+                            throw IllegalStateException(
+                                "Group handler for tag ${tag.tagLabel} completed before accepting intent",
+                                e,
+                            )
+                        }
+                        retried = true
+                        removeStaleGroup(tag, group)
+                        group = openGroup(tag)
+                    }
+                    // Non-ClosedSendChannelException close causes, including cancellation and
+                    // handler failures, propagate naturally to the groupHandle catch blocks.
+                }
+            }
+        }
+    }
+
     try {
         collect { intent ->
             val tag = tagSelector(intent)
             val existingGroup = activeGroups[tag]
             // Reopen if this is a new tag or the previous channel was torn down.
             val group = if (existingGroup == null || existingGroup.isClosedForSend) {
-                // Remove the stale entry first so openGroup writes a clean new mapping.
                 if (existingGroup != null) {
-                    // Completion cleanup may already have removed it. Only log when this
-                    // routing path actually removed the stale registration.
-                    if (activeGroups.remove(tag, existingGroup)) {
-                        logger.w(TAG) { "Stale channel detected for group ${tag.tagLabel}, reopening." }
-                    }
+                    removeStaleGroup(tag, existingGroup)
                 }
                 openGroup(tag)
             } else {
                 existingGroup
             }
 
-            // Try a non-blocking send first so a full channel can be diagnosed before suspending.
-            val result = group.channel.trySend(intent)
-            when {
-                result.isSuccess -> group.onBuffered()
-                result.isClosed -> {
-                    // The channel closed between the check and trySend; propagate its
-                    // cancellation instead of reopening.
-                    group.channel.send(intent)
-                    group.onBuffered()
-                }
-
-                else -> {
-                    group.onWillSuspend()
-                    group.channel.send(intent)
-                    group.onBuffered()
-                }
-            }
+            sendIntent(tag, group, intent)
         }
     } catch (e: CancellationException) {
         cause = e
