@@ -149,6 +149,12 @@ class InternalExtensionsTest {
         assertTrue(noCause.isRecoverableGroupCloseCause())
         assertTrue(ClosedSendChannelException("closed").isRecoverableGroupCloseCause())
         assertTrue(CancellationException("flow aborted").isRecoverableGroupCloseCause())
+        assertTrue(
+            CancellationException(
+                "channel cancelled",
+                CancellationException("nested cancellation"),
+            ).isRecoverableGroupCloseCause(),
+        )
         assertFalse(
             CancellationException(
                 "consumer failed",
@@ -893,7 +899,11 @@ class InternalExtensionsTest {
             }
         }
 
-        assertSame(expected, thrown)
+        assertEquals(expected::class, thrown::class)
+        assertEquals(expected.message, thrown.message)
+        // kotlinx.coroutines may deliver a stack-trace-recovered copy whose cause is the original
+        // exception, so identity is asserted through the cause chain instead of the thrown instance.
+        assertTrue(generateSequence<Throwable>(thrown) { it.cause }.any { it === expected })
     }
 
     @Test

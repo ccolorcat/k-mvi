@@ -47,16 +47,23 @@ internal fun resolveBufferedChannelCapacity(propertyValue: String?): Int {
 /**
  * Whether closing the group channel represents recoverable group completion rather than failure.
  *
- * A null cause and [ClosedSendChannelException] represent normal closure. Any
- * [CancellationException] without a cause is treated as a recoverable consumer cancellation while
- * routing remains active; this includes early Flow aborts such as `take(1)`, explicit channel
- * cancellation, and child timeouts. Cancellation wrapping a cause is a real downstream/handler
- * failure and must be propagated.
+ * A null cause and [ClosedSendChannelException] represent normal closure. A [CancellationException]
+ * whose cause chain contains only cancellation exceptions is treated as a recoverable consumer
+ * cancellation while routing remains active; this includes early Flow aborts such as `take(1)`,
+ * explicit channel cancellation, and child timeouts. Cancellation wrapping a non-cancellation cause
+ * is a real downstream/handler failure and must be propagated.
+ *
+ * The chain is walked because kotlinx.coroutines may resume a suspended send with a
+ * stack-trace-recovered copy of the close cause whose own cause is the original exception.
  */
 internal fun Throwable?.isRecoverableGroupCloseCause(): Boolean {
-    return this == null ||
-        this is ClosedSendChannelException ||
-        (this is CancellationException && cause == null)
+    if (this == null || this is ClosedSendChannelException) return true
+    if (this !is CancellationException) return false
+    var current: Throwable? = cause
+    while (current is CancellationException) {
+        current = current.cause
+    }
+    return current == null
 }
 
 private fun Throwable.typeLabel(): String =
@@ -74,7 +81,8 @@ private val defaultBufferedChannelCapacity: Int =
  * different coroutines, so their atomic updates may interleave with a real receive. The tracked
  * depth can therefore transiently differ from the channel's actual buffer occupancy, including
  * briefly negative values. This affects only diagnostic timing and values, never routing or
- * backpressure.
+ * backpressure; the only exception is a custom [cc.colorcat.mvi.Logger] that throws, whose
+ * exception propagates to the routing coroutine.
  */
 private class FillMonitor(private val tag: Any, private val capacity: Int) {
     private val warnAt = capacity.percentageCeiling(GROUP_CAPACITY_WARNING_PERCENT)
@@ -116,6 +124,11 @@ private class FillMonitor(private val tag: Any, private val capacity: Int) {
 
 /**
  * Group channel plus an optional bounded-capacity monitor.
+ *
+ * A monitor is installed for [Channel.BUFFERED] (using the resolved default buffered capacity) and
+ * for positive bounded capacities. [Channel.UNLIMITED], [Channel.RENDEZVOUS], [Channel.CONFLATED],
+ * and non-positive capacities install no monitor, so [onBuffered], [onWillSuspend], and
+ * [onConsumed] are no-ops.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class GroupChannel<I>(tag: Any, capacity: Int) {
@@ -187,8 +200,8 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
             result.isClosed -> {
                 currentCoroutineContext().ensureActive()
                 val closeCause = result.exceptionOrNull()
-                if (!closeCause.isRecoverableGroupCloseCause()) {
-                    throw requireNotNull(closeCause)
+                if (closeCause != null && !closeCause.isRecoverableGroupCloseCause()) {
+                    throw closeCause
                 }
                 if (retried) throw completedBeforeAccepting(closeCause)
                 retried = true
@@ -202,8 +215,9 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
                     group.channel.send(intent)
                 } catch (t: Throwable) {
                     // The channel can close after trySend reports capacity is available.
-                    if (!t.isRecoverableGroupCloseCause()) throw t
+                    // Cancellation must win over a close cause when both race.
                     currentCoroutineContext().ensureActive()
+                    if (!t.isRecoverableGroupCloseCause()) throw t
                     if (retried) throw completedBeforeAccepting(t)
                     retried = true
                     onStale(group)
