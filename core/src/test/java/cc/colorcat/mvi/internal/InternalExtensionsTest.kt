@@ -178,9 +178,9 @@ class InternalExtensionsTest {
         var staleCount = 0
         group.sendWithReopen(
             intent = 2,
+            tag = "group",
             openReplacement = { replacement },
             onStale = { staleCount++ },
-            tagLabel = { "group" },
         )
 
         assertEquals(1, staleCount)
@@ -198,7 +198,7 @@ class InternalExtensionsTest {
             intent = "intent",
             openReplacement = { replacement },
             onStale = { staleCount++ },
-            tagLabel = { tag },
+            tag = tag,
         )
 
         assertEquals(1, staleCount)
@@ -216,9 +216,9 @@ class InternalExtensionsTest {
             runBlocking {
                 closedGroup.sendWithReopen(
                     intent = "intent",
+                    tag = tag,
                     openReplacement = { closedReplacement },
                     onStale = { staleCount++ },
-                    tagLabel = { tag },
                 )
             }
         }
@@ -240,7 +240,7 @@ class InternalExtensionsTest {
                     intent = "intent",
                     openReplacement = { error("must not reopen") },
                     onStale = { staleCount++ },
-                    tagLabel = { "group" },
+                    tag = "group",
                 )
             }
         }
@@ -261,7 +261,7 @@ class InternalExtensionsTest {
                 intent = 1,
                 openReplacement = { replacement },
                 onStale = { staleCount++ },
-                tagLabel = { "group" },
+                tag = "group",
             )
         }
         yield()
@@ -270,6 +270,32 @@ class InternalExtensionsTest {
 
         assertEquals(1, staleCount)
         assertEquals(1, replacement.channel.receive())
+    }
+
+    @Test
+    fun `cancelling a suspended send does not reopen or report stale`() = runBlocking {
+        val group = GroupChannel<Int>("group", 1)
+        group.channel.trySend(0).getOrThrow()
+        val replacement = GroupChannel<Int>("group", Channel.UNLIMITED)
+        var staleCount = 0
+
+        val sending = async {
+            group.sendWithReopen(
+                intent = 1,
+                tag = "group",
+                openReplacement = { replacement },
+                onStale = { staleCount++ },
+            )
+        }
+        yield()
+        sending.cancel(CancellationException("routing cancelled"))
+
+        val thrown = runCatching { sending.await() }.exceptionOrNull()
+        assertTrue(thrown is CancellationException)
+        assertEquals("routing cancelled", thrown?.message)
+        assertEquals(0, staleCount)
+        assertTrue(replacement.channel.tryReceive().isFailure)
+        assertTrue(logs.entries.none { it.priority == Logger.ERROR })
     }
 
     @Test
@@ -292,7 +318,7 @@ class InternalExtensionsTest {
                     intent = 1,
                     openReplacement = { replacement },
                     onStale = { staleCount++ },
-                    tagLabel = { "group" },
+                    tag = "group",
                 )
             }
         }
