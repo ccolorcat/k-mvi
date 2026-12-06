@@ -127,6 +127,9 @@ private class FillMonitor(private val tag: Any, private val capacity: Int) {
  * for positive bounded capacities. [Channel.UNLIMITED], [Channel.RENDEZVOUS], [Channel.CONFLATED],
  * and non-positive capacities install no monitor, so [onBuffered], [onWillSuspend], and
  * [onConsumed] are no-ops.
+ *
+ * The channel is valid only while its consumer flow is active. The owner must close it when that
+ * flow completes; intents already buffered but not consumed at that point may be discarded.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class GroupChannel<I>(tag: Any, capacity: Int) {
@@ -235,6 +238,11 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
  * fresh group is opened and the intent is retried once. Exceptional closures and routing
  * cancellation are propagated. If the replacement also closes before accepting the intent,
  * groupHandle fails.
+ *
+ * The handler must keep collecting its receiver flow for the lifetime of the group. When the handler
+ * flow completes, the group channel is closed; intents already buffered but not consumed may be
+ * discarded.
+ *
  * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
  * routing coroutine, so a full group channel blocks routing for every group. The caller must
  * flatten the outer Flow with high concurrency, for example `flattenMerge(Int.MAX_VALUE)`.
@@ -293,8 +301,8 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandleWithHook(
             .handler(tag)
             .onCompletion { closeCause ->
                 // The group can no longer accept intents once its handler Flow completes.
-                // Close the channel before removing its registration so no consumerless channel
-                // can remain reachable by a racing router.
+                // Close before removal so a later lookup cannot observe an open, consumerless
+                // channel. An already in-flight send may still race with group completion.
                 group.close(closeCause)
                 // Remove only this exact registration so a concurrently opened replacement
                 // for the same tag is never removed.
