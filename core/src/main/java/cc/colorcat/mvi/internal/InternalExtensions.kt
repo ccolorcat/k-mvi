@@ -30,11 +30,12 @@ private const val GROUP_CAPACITY_WARNING_RESET_PERCENT = 50
 private const val PERCENT_BASE = 100
 
 /**
- * Resolves the capacity used by [Channel.BUFFERED].
+ * Resolves the capacity used by [Channel.BUFFERED] for diagnostics.
  *
- * kotlinx.coroutines allows the JVM default to be overridden through
- * [Channel.DEFAULT_BUFFER_PROPERTY_NAME]. Mirror its validation so diagnostics use the same
- * capacity as the channel that was actually created.
+ * kotlinx.coroutines reads [Channel.DEFAULT_BUFFER_PROPERTY_NAME] once when its channel factory
+ * initializes and fails if the value is invalid or outside `1 until Channel.UNLIMITED`. This
+ * resolver instead falls back to 64 so diagnostics can never introduce an additional failure.
+ * The property must be set before the JVM creates channels for both values to match.
  */
 internal fun resolveBufferedChannelCapacity(propertyValue: String?): Int {
     return propertyValue
@@ -43,48 +44,51 @@ internal fun resolveBufferedChannelCapacity(propertyValue: String?): Int {
         ?: FALLBACK_BUFFERED_CHANNEL_CAPACITY
 }
 
+/**
+ * Whether closing the group channel represents recoverable group completion rather than failure.
+ *
+ * A null cause and [ClosedSendChannelException] represent normal closure. Any
+ * [CancellationException] without a cause is treated as a recoverable consumer cancellation while
+ * routing remains active; this includes early Flow aborts such as `take(1)`, explicit channel
+ * cancellation, and child timeouts. Cancellation wrapping a cause is a real downstream/handler
+ * failure and must be propagated.
+ */
+internal fun Throwable?.isRecoverableGroupCloseCause(): Boolean {
+    return this == null ||
+        this is ClosedSendChannelException ||
+        (this is CancellationException && cause == null)
+}
+
+private fun Throwable.typeLabel(): String =
+    this::class.qualifiedName ?: javaClass.name
+
+// Read once, matching Channel.Factory; the system property should be configured at JVM startup.
 @OptIn(DelicateCoroutinesApi::class)
 private val defaultBufferedChannelCapacity: Int =
     resolveBufferedChannelCapacity(System.getProperty(Channel.DEFAULT_BUFFER_PROPERTY_NAME))
 
 /**
- * Tracks group channel fill and emits sparse diagnostics.
+ * Best-effort fill monitor for a bounded group channel.
+ *
+ * The tracked depth is intentionally approximate: [onBuffered] and [onConsumed] can run in
+ * different coroutines, so their atomic updates may interleave with a real receive. The tracked
+ * depth can therefore transiently differ from the channel's actual buffer occupancy, including
+ * briefly negative values. This affects only diagnostic timing and values, never routing or
+ * backpressure.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
-private class GroupChannel<I>(tag: Any, capacity: Int) {
-    val channel = Channel<I>(capacity)
-
-    val isClosedForSend: Boolean
-        get() = channel.isClosedForSend
-
-    // Negative means percentage-based monitoring is not meaningful.
-    private val fixedCapacity = when (capacity) {
-        Channel.BUFFERED -> defaultBufferedChannelCapacity
-        in 1 until Channel.UNLIMITED -> capacity
-        else -> -1
-    }
-    private val warnAt = if (fixedCapacity > 0) {
-        fixedCapacity.percentageCeiling(GROUP_CAPACITY_WARNING_PERCENT)
-    } else {
-        -1
-    }
-    private val rearmAt = if (fixedCapacity > 0) {
-        fixedCapacity.percentageFloor(GROUP_CAPACITY_WARNING_RESET_PERCENT)
-    } else {
-        -1
-    }
-
+private class FillMonitor(private val tag: Any, private val capacity: Int) {
+    private val warnAt = capacity.percentageCeiling(GROUP_CAPACITY_WARNING_PERCENT)
+    private val rearmAt = capacity.percentageFloor(GROUP_CAPACITY_WARNING_RESET_PERCENT)
     private val depth = AtomicInteger(0)
     private val nearFullWarned = AtomicBoolean(false)
     private val fullWarned = AtomicBoolean(false)
-    private val tagLabel = tag.tagLabel
 
     fun onBuffered() {
-        if (fixedCapacity <= 0) return
         val current = depth.incrementAndGet()
         if (current >= warnAt && nearFullWarned.compareAndSet(false, true)) {
             logger.w(TAG) {
-                "HYBRID group $tagLabel channel at $current/$fixedCapacity (>=80%). " +
+                "HYBRID group ${tag.tagLabel} channel at $current/$capacity " +
+                    "(>=${GROUP_CAPACITY_WARNING_PERCENT}%). " +
                     "Handler is slower than intent arrival; the shared router will block " +
                     "when this channel fills. Throttle producers, review grouping, " +
                     "or increase groupChannelCapacity."
@@ -93,22 +97,49 @@ private class GroupChannel<I>(tag: Any, capacity: Int) {
     }
 
     fun onWillSuspend() {
-        if (fixedCapacity <= 0) return
         if (fullWarned.compareAndSet(false, true)) {
             logger.w(TAG) {
-                "HYBRID group $tagLabel channel is FULL (capacity=$fixedCapacity). " +
-                    "Routing suspended — ALL groups are now blocked. " +
-                    "Increase groupChannelCapacity or use Channel.UNLIMITED."
+                "HYBRID group ${tag.tagLabel} channel is FULL (capacity=$capacity). " +
+                    "Routing is about to suspend; ALL groups will be blocked until capacity " +
+                    "becomes available. Increase groupChannelCapacity or use Channel.UNLIMITED."
             }
         }
     }
 
     fun onConsumed() {
-        if (fixedCapacity <= 0) return
         if (depth.decrementAndGet() <= rearmAt) {
             nearFullWarned.set(false)
             fullWarned.set(false)
         }
+    }
+}
+
+/**
+ * Group channel plus an optional bounded-capacity monitor.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class GroupChannel<I>(tag: Any, capacity: Int) {
+    val channel = Channel<I>(capacity)
+
+    val isClosedForSend: Boolean
+        get() = channel.isClosedForSend
+
+    private val fillMonitor = when (capacity) {
+        Channel.BUFFERED -> FillMonitor(tag, defaultBufferedChannelCapacity)
+        in 1 until Channel.UNLIMITED -> FillMonitor(tag, capacity)
+        else -> null
+    }
+
+    fun onBuffered() {
+        fillMonitor?.onBuffered()
+    }
+
+    fun onWillSuspend() {
+        fillMonitor?.onWillSuspend()
+    }
+
+    fun onConsumed() {
+        fillMonitor?.onConsumed()
     }
 
     fun close(cause: Throwable?) = channel.close(cause)
@@ -121,11 +152,81 @@ private fun Int.percentageFloor(percent: Int): Int =
     (toLong() * percent / PERCENT_BASE).toInt()
 
 /**
+ * Sends [intent] to a group, reopening it once when the original channel closed recoverably
+ * (normal close or cancellation without a cause).
+ *
+ * Non-recoverable close causes are propagated. When the replacement channel also closes
+ * recoverably before accepting the intent, the send fails with an [IllegalStateException] carrying
+ * the close cause, preventing an unbounded retry loop.
+ */
+internal suspend fun <I> GroupChannel<I>.sendWithReopen(
+    intent: I,
+    openReplacement: suspend () -> GroupChannel<I>,
+    onStale: (GroupChannel<I>) -> Unit,
+    tagLabel: () -> String,
+) {
+    var group = this
+    var retried = false
+
+    fun completedBeforeAccepting(cause: Throwable?): IllegalStateException {
+        return IllegalStateException(
+            "Group handler for tag ${tagLabel()} completed before accepting intent",
+            cause,
+        )
+    }
+
+    while (true) {
+        // Try a non-blocking send first so a full channel can be diagnosed before suspending.
+        val result = group.channel.trySend(intent)
+        when {
+            result.isSuccess -> {
+                group.onBuffered()
+                return
+            }
+
+            result.isClosed -> {
+                currentCoroutineContext().ensureActive()
+                val closeCause = result.exceptionOrNull()
+                if (!closeCause.isRecoverableGroupCloseCause()) {
+                    throw requireNotNull(closeCause)
+                }
+                if (retried) throw completedBeforeAccepting(closeCause)
+                retried = true
+                onStale(group)
+                group = openReplacement()
+            }
+
+            else -> {
+                group.onWillSuspend()
+                try {
+                    group.channel.send(intent)
+                } catch (t: Throwable) {
+                    // The channel can close after trySend reports capacity is available.
+                    if (!t.isRecoverableGroupCloseCause()) throw t
+                    currentCoroutineContext().ensureActive()
+                    if (retried) throw completedBeforeAccepting(t)
+                    retried = true
+                    onStale(group)
+                    group = openReplacement()
+                    continue
+                }
+                // Keep this outside the send try: a monitoring/logging failure must not be
+                // mistaken for a channel close and must never resend an already delivered intent.
+                group.onBuffered()
+                return
+            }
+        }
+    }
+}
+
+/**
  * Groups intents by tag, emitting one inner Flow per active tag.
  *
  * A group remains registered while its inner Flow is active and is removed once that Flow
- * completes. If a group closes between channel lookup and send, a fresh group is opened and the
- * intent is retried once; if the replacement closes before accepting it, groupHandle fails.
+ * completes. If a group consumer is cancelled without a cause while routing remains active, a
+ * fresh group is opened and the intent is retried once. Exceptional closures and routing
+ * cancellation are propagated. If the replacement also closes before accepting the intent,
+ * groupHandle fails.
  * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
  * routing coroutine, so a full group channel blocks routing for every group. The caller must
  * flatten the outer Flow with high concurrency, for example `flattenMerge(Int.MAX_VALUE)`.
@@ -133,6 +234,17 @@ private fun Int.percentageFloor(percent: Int): Int =
 internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
     config: HybridStrategyConfig,
     tagSelector: (I) -> Any,
+    handler: Flow<I>.(tag: Any) -> Flow<R>,
+): Flow<Flow<R>> = groupHandleWithHook(config, tagSelector, {}, handler)
+
+/**
+ * [groupHandle] with an internal hook invoked after resolving a group and before sending.
+ * Production callers should use [groupHandle].
+ */
+internal fun <I : Mvi.Intent, R> Flow<I>.groupHandleWithHook(
+    config: HybridStrategyConfig,
+    tagSelector: (I) -> Any,
+    beforeSend: (GroupChannel<I>) -> Unit,
     handler: Flow<I>.(tag: Any) -> Flow<R>,
 ): Flow<Flow<R>> = flow {
     // Both the routing coroutine and completed group flows mutate this map.
@@ -171,73 +283,29 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
         val groupFlow = group.channel.consumeAsFlow()
             .onEach { group.onConsumed() }
             .handler(tag)
-            .onCompletion {
+            .onCompletion { closeCause ->
                 // The group can no longer accept intents once its handler Flow completes.
                 // Remove only this exact registration so a concurrently opened replacement
                 // for the same tag is never removed.
-                activeGroups.remove(tag, group)
+                if (activeGroups.remove(tag, group)) {
+                    when {
+                        closeCause == null -> logger.d(TAG) {
+                            "Group flow completed normally and was removed: ${tag.tagLabel}"
+                        }
+                        closeCause.isRecoverableGroupCloseCause() -> logger.d(TAG) {
+                            "Group flow aborted and was removed: " +
+                                "${tag.tagLabel}, cause=${closeCause.typeLabel()}"
+                        }
+                        else -> logger.d(TAG) {
+                            "Group flow failed and was removed: " +
+                                "${tag.tagLabel}, cause=${closeCause.typeLabel()}"
+                        }
+                    }
+                }
             }
         emit(groupFlow)
         warnIfGroupCountHigh(tag)
         return group
-    }
-
-    suspend fun sendIntent(tag: Any, initialGroup: GroupChannel<I>, intent: I) {
-        var group = initialGroup
-        var retried = false
-
-        while (true) {
-            // Try a non-blocking send first so a full channel can be diagnosed before suspending.
-            val result = group.channel.trySend(intent)
-            when {
-                result.isSuccess -> {
-                    group.onBuffered()
-                    return
-                }
-
-                result.isClosed -> {
-                    // A closed result can be caused by normal completion or by cancellation/failure.
-                    // Only reopen for a previously active group that ended normally.
-                    currentCoroutineContext().ensureActive()
-                    val closeCause = result.exceptionOrNull()
-                    if (closeCause != null && closeCause !is ClosedSendChannelException) {
-                        throw closeCause
-                    }
-                    if (retried) {
-                        throw IllegalStateException(
-                            "Group handler for tag ${tag.tagLabel} completed before accepting intent",
-                            closeCause,
-                        )
-                    }
-                    retried = true
-                    removeStaleGroup(tag, group)
-                    group = openGroup(tag)
-                }
-
-                else -> {
-                    group.onWillSuspend()
-                    try {
-                        group.channel.send(intent)
-                        group.onBuffered()
-                        return
-                    } catch (e: ClosedSendChannelException) {
-                        // The channel closed after trySend reported capacity was available.
-                        currentCoroutineContext().ensureActive()
-                        if (retried) {
-                            throw IllegalStateException(
-                                "Group handler for tag ${tag.tagLabel} completed before accepting intent",
-                                e,
-                            )
-                        }
-                        retried = true
-                        removeStaleGroup(tag, group)
-                        group = openGroup(tag)
-                    }
-                    // Non-ClosedSendChannelException close causes, including cancellation and
-                    // handler failures, propagate naturally to the groupHandle catch blocks.
-                }
-            }
-        }
     }
 
     try {
@@ -254,15 +322,20 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
                 existingGroup
             }
 
-            sendIntent(tag, group, intent)
+            beforeSend(group)
+            group.sendWithReopen(
+                intent = intent,
+                openReplacement = { openGroup(tag) },
+                onStale = { stale -> removeStaleGroup(tag, stale) },
+                tagLabel = { tag.tagLabel },
+            )
         }
-    } catch (e: CancellationException) {
-        cause = e
-        throw e
-    } catch (e: Exception) {
-        logger.e(TAG, e) { "groupHandle failed, upstream will be cancelled" }
-        cause = e
-        throw e
+    } catch (t: Throwable) {
+        cause = t
+        if (t !is CancellationException) {
+            logger.e(TAG, t) { "groupHandle failed, upstream will be cancelled" }
+        }
+        throw t
     } finally {
         // Propagate the upstream cause so inner flows terminate instead of completing silently.
         val groups = activeGroups.values.toList()

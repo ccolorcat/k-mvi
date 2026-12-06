@@ -5,13 +5,16 @@ import cc.colorcat.mvi.KMvi
 import cc.colorcat.mvi.Logger
 import cc.colorcat.mvi.Mvi
 import cc.colorcat.mvi.TestLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.flow.flattenMerge
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -32,6 +35,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class InternalExtensionsTest {
@@ -136,6 +140,196 @@ class InternalExtensionsTest {
         assertEquals(64, resolveBufferedChannelCapacity("-1"))
         assertEquals(64, resolveBufferedChannelCapacity("0"))
         assertEquals(64, resolveBufferedChannelCapacity(Channel.UNLIMITED.toString()))
+    }
+
+    @Test
+    fun `recoverable group close causes are classified correctly`() {
+        val noCause: Throwable? = null
+
+        assertTrue(noCause.isRecoverableGroupCloseCause())
+        assertTrue(ClosedSendChannelException("closed").isRecoverableGroupCloseCause())
+        assertTrue(CancellationException("flow aborted").isRecoverableGroupCloseCause())
+        assertFalse(
+            CancellationException(
+                "consumer failed",
+                IllegalStateException("handler failure"),
+            ).isRecoverableGroupCloseCause(),
+        )
+        assertFalse(IllegalStateException("unexpected failure").isRecoverableGroupCloseCause())
+    }
+
+    @Test
+    fun `sendWithReopen treats take early abort as recoverable`() = runBlocking {
+        val group = GroupChannel<Int>("group", Channel.BUFFERED)
+        val consumer = launch {
+            group.channel.consumeAsFlow().take(1).toList()
+        }
+
+        group.channel.send(1)
+        consumer.join()
+
+        val replacement = GroupChannel<Int>("group", Channel.UNLIMITED)
+        var staleCount = 0
+        group.sendWithReopen(
+            intent = 2,
+            openReplacement = { replacement },
+            onStale = { staleCount++ },
+            tagLabel = { "group" },
+        )
+
+        assertEquals(1, staleCount)
+        assertEquals(2, replacement.channel.receive())
+    }
+
+    @Test
+    fun `sendWithReopen retries once on normal group close`() = runBlocking {
+        val tag = "group"
+        val closedGroup = GroupChannel<String>(tag, Channel.BUFFERED).apply { close(null) }
+        val replacement = GroupChannel<String>(tag, Channel.UNLIMITED)
+        var staleCount = 0
+
+        closedGroup.sendWithReopen(
+            intent = "intent",
+            openReplacement = { replacement },
+            onStale = { staleCount++ },
+            tagLabel = { tag },
+        )
+
+        assertEquals(1, staleCount)
+        assertEquals("intent", replacement.channel.receive())
+    }
+
+    @Test
+    fun `sendWithReopen fails when replacement also closes`() = runBlocking {
+        val tag = "group"
+        val closedGroup = GroupChannel<String>(tag, Channel.BUFFERED).apply { close(null) }
+        val closedReplacement = GroupChannel<String>(tag, Channel.BUFFERED).apply { close(null) }
+        var staleCount = 0
+
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            runBlocking {
+                closedGroup.sendWithReopen(
+                    intent = "intent",
+                    openReplacement = { closedReplacement },
+                    onStale = { staleCount++ },
+                    tagLabel = { tag },
+                )
+            }
+        }
+
+        assertEquals(1, staleCount)
+        assertTrue(thrown.message.orEmpty().contains("completed before accepting intent"))
+    }
+
+    @Test
+    fun `sendWithReopen propagates exceptional group close`() = runBlocking {
+        val expected = IllegalStateException("handler failure")
+        val group = GroupChannel<String>("group", Channel.BUFFERED)
+        group.close(CancellationException("consumer failed", expected))
+        var staleCount = 0
+
+        val thrown = assertThrows(CancellationException::class.java) {
+            runBlocking {
+                group.sendWithReopen(
+                    intent = "intent",
+                    openReplacement = { error("must not reopen") },
+                    onStale = { staleCount++ },
+                    tagLabel = { "group" },
+                )
+            }
+        }
+
+        assertEquals(0, staleCount)
+        assertSame(expected, thrown.cause)
+    }
+
+    @Test
+    fun `sendWithReopen retries when a suspended send races with channel cancellation`() = runBlocking {
+        val group = GroupChannel<Int>("group", 1)
+        group.channel.trySend(0).getOrThrow()
+        val replacement = GroupChannel<Int>("group", Channel.UNLIMITED)
+        var staleCount = 0
+
+        val sending = async {
+            group.sendWithReopen(
+                intent = 1,
+                openReplacement = { replacement },
+                onStale = { staleCount++ },
+                tagLabel = { "group" },
+            )
+        }
+        yield()
+        group.channel.cancel()
+        sending.await()
+
+        assertEquals(1, staleCount)
+        assertEquals(1, replacement.channel.receive())
+    }
+
+    @Test
+    fun `sendWithReopen does not resend after onBuffered throws`() = runBlocking {
+        val throwingLogger = Logger { _, _, _, message ->
+            if (message().contains("channel at")) {
+                throw CancellationException("logger failed")
+            }
+        }
+        KMvi.configure { KMvi.Configuration(logger = throwingLogger) }
+
+        val group = GroupChannel<Int>("group", 1)
+        group.channel.trySend(0).getOrThrow()
+        val replacement = GroupChannel<Int>("group", Channel.UNLIMITED)
+        var staleCount = 0
+
+        val sending = async {
+            runCatching {
+                group.sendWithReopen(
+                    intent = 1,
+                    openReplacement = { replacement },
+                    onStale = { staleCount++ },
+                    tagLabel = { "group" },
+                )
+            }
+        }
+        yield()
+        group.channel.receive()
+
+        val outcome = sending.await()
+        assertTrue(outcome.exceptionOrNull() is CancellationException)
+        assertEquals(0, staleCount)
+        assertTrue(replacement.channel.tryReceive().isFailure)
+    }
+
+    @OptIn(FlowPreview::class)
+    @Test
+    fun `groupHandle reopens group closed between lookup and send without duplicate delivery`() = runBlocking {
+        val openedGroups = AtomicInteger()
+        val handledIntents = AtomicInteger()
+        val closedFirstGroup = AtomicBoolean(false)
+
+        val results = flow {
+            emit(TaggedIntent("race", 1))
+        }.groupHandleWithHook(
+            config = HybridStrategyConfig(
+                groupChannelCapacity = 1,
+                groupCountWarningThreshold = Int.MAX_VALUE,
+            ),
+            tagSelector = { it.tag },
+            beforeSend = { group ->
+                if (closedFirstGroup.compareAndSet(false, true)) {
+                    group.close(null)
+                }
+            },
+        ) {
+            openedGroups.incrementAndGet()
+            map { intent ->
+                handledIntents.incrementAndGet()
+                intent.id
+            }
+        }.flattenMerge(Int.MAX_VALUE).toList()
+
+        assertEquals(listOf(1), results)
+        assertEquals(2, openedGroups.get())
+        assertEquals(1, handledIntents.get())
     }
 
     // --- groupHandle diagnostics ---
@@ -452,7 +646,7 @@ class InternalExtensionsTest {
         val saturationWarnings = logs.messages(Logger.WARN).filter { it.contains("is FULL") }
         assertEquals(1, saturationWarnings.size)
         assertTrue(saturationWarnings.single().contains("capacity=1"))
-        assertTrue(saturationWarnings.single().contains("ALL groups are now blocked"))
+        assertTrue(saturationWarnings.single().contains("ALL groups will be blocked"))
     }
 
     @OptIn(FlowPreview::class)
@@ -700,6 +894,33 @@ class InternalExtensionsTest {
         }
 
         assertSame(expected, thrown)
+    }
+
+    @Test
+    fun `groupHandle logs and propagates Error`() {
+        val expected = AssertionError("upstream error")
+
+        val thrown = assertThrows(AssertionError::class.java) {
+            runBlocking {
+                flow {
+                    emit(TaggedIntent("error", 1))
+                }.groupHandle(
+                    config = HybridStrategyConfig(
+                        groupChannelCapacity = 1,
+                        groupCountWarningThreshold = Int.MAX_VALUE,
+                    ),
+                    tagSelector = { throw expected },
+                ) {
+                    map { it.id }
+                }.toList()
+            }
+        }
+
+        assertSame(expected, thrown)
+        val errors = logs.entries.filter { it.priority == Logger.ERROR }
+        assertEquals(1, errors.size)
+        assertSame(expected, errors.single().cause)
+        assertEquals("groupHandle failed, upstream will be cancelled", errors.single().message)
     }
 
     @OptIn(FlowPreview::class)
