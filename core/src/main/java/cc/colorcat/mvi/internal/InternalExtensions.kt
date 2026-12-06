@@ -3,6 +3,7 @@ package cc.colorcat.mvi.internal
 import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.Mvi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
@@ -23,10 +24,28 @@ import java.util.concurrent.atomic.AtomicInteger
 internal val Mvi.Intent.diagnosticName: String
     get() = this::class.qualifiedName ?: this.javaClass.name
 
-private const val DEFAULT_BUFFERED_CHANNEL_CAPACITY = 64
+private const val FALLBACK_BUFFERED_CHANNEL_CAPACITY = 64
 private const val GROUP_CAPACITY_WARNING_PERCENT = 80
 private const val GROUP_CAPACITY_WARNING_RESET_PERCENT = 50
 private const val PERCENT_BASE = 100
+
+/**
+ * Resolves the capacity used by [Channel.BUFFERED].
+ *
+ * kotlinx.coroutines allows the JVM default to be overridden through
+ * [Channel.DEFAULT_BUFFER_PROPERTY_NAME]. Mirror its validation so diagnostics use the same
+ * capacity as the channel that was actually created.
+ */
+internal fun resolveBufferedChannelCapacity(propertyValue: String?): Int {
+    return propertyValue
+        ?.toIntOrNull()
+        ?.takeIf { it in 1 until Channel.UNLIMITED }
+        ?: FALLBACK_BUFFERED_CHANNEL_CAPACITY
+}
+
+@OptIn(DelicateCoroutinesApi::class)
+private val defaultBufferedChannelCapacity: Int =
+    resolveBufferedChannelCapacity(System.getProperty(Channel.DEFAULT_BUFFER_PROPERTY_NAME))
 
 /**
  * Tracks group channel fill and emits sparse diagnostics.
@@ -40,7 +59,7 @@ private class GroupChannel<I>(tag: Any, capacity: Int) {
 
     // Negative means percentage-based monitoring is not meaningful.
     private val fixedCapacity = when (capacity) {
-        Channel.BUFFERED -> DEFAULT_BUFFERED_CHANNEL_CAPACITY
+        Channel.BUFFERED -> defaultBufferedChannelCapacity
         in 1 until Channel.UNLIMITED -> capacity
         else -> -1
     }

@@ -120,6 +120,24 @@ class InternalExtensionsTest {
         assertFalse(name.contains("42"))
     }
 
+    @Test
+    fun `buffered channel capacity honors valid default buffer override`() {
+        assertEquals(128, resolveBufferedChannelCapacity("128"))
+        assertEquals(
+            Channel.UNLIMITED - 1,
+            resolveBufferedChannelCapacity((Channel.UNLIMITED - 1).toString()),
+        )
+    }
+
+    @Test
+    fun `buffered channel capacity falls back for invalid default buffer override`() {
+        assertEquals(64, resolveBufferedChannelCapacity(null))
+        assertEquals(64, resolveBufferedChannelCapacity("not-a-number"))
+        assertEquals(64, resolveBufferedChannelCapacity("-1"))
+        assertEquals(64, resolveBufferedChannelCapacity("0"))
+        assertEquals(64, resolveBufferedChannelCapacity(Channel.UNLIMITED.toString()))
+    }
+
     // --- groupHandle diagnostics ---
 
     @OptIn(FlowPreview::class)
