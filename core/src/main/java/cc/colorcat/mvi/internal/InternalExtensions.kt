@@ -1,8 +1,11 @@
+@file:OptIn(DelicateCoroutinesApi::class)
+
 package cc.colorcat.mvi.internal
 
 import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.Mvi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException

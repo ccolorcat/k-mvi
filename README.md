@@ -93,11 +93,12 @@ sealed interface CounterContract {
 ```kotlin
 // CounterContract.State / Event / Intent / PartialChange (and the COUNT_* constants) are imported for brevity.
 class CounterViewModel : ViewModel() {
-    // Register one handler per intent type; the intent type is inferred from each reference.
+    // registerSingle: synchronous handler returning exactly one PartialChange.
+    // register: Flow-returning handler for async or multi-emission work.
     private val contract by contract(initState = State()) {
-        register(::handleIncrement) // synchronous, single PartialChange
-        register(::handleDecrement) // synchronous, single PartialChange
-        register(::handleReset)     // asynchronous, Flow<PartialChange>
+        registerSingle<Intent.Increment> { handleIncrement(it) }
+        registerSingle<Intent.Decrement> { handleDecrement(it) }
+        register(Intent.Reset::class.java, IntentHandler { handleReset(it) })
     }
 
     val stateFlow: StateFlow<State> = contract.stateFlow
@@ -626,7 +627,7 @@ class MyViewModel : ViewModel() {
 - No async operations needed
 - State update logic is self-contained
 
-#### Using register() Method
+#### Using registerSingle() and register()
 
 Alternative approach using explicit registration:
 
@@ -634,11 +635,10 @@ Alternative approach using explicit registration:
 private val contract by contract(
     initState = MyState()
 ) {
-    // The intent type is inferred from each handler reference.
-    register(::handleIncrement)
-    register(::handleDecrement)
-    // Or pass the type explicitly (handy for the Java-style API):
-    // register(IncrementIntent::class.java, ::handleIncrement)
+    registerSingle<IncrementIntent> { handleIncrement(it) }
+    registerSingle<DecrementIntent> { handleDecrement(it) }
+    // Flow-returning handlers are explicitly wrapped:
+    register(ResetIntent::class.java, IntentHandler { handleReset(it) })
 }
 ```
 
@@ -1445,8 +1445,8 @@ generated binding factory references explicitly.
 ## Requirements
 
 - Android API 24+ (Android 7.0)
-- Kotlin 1.9.10+
-- Coroutines 1.6.0+
+- Kotlin 2.2.10+
+- Coroutines 1.11.0+
 
 ## Dependencies
 

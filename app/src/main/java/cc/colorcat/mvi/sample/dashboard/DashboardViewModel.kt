@@ -27,7 +27,7 @@ import java.util.Locale
  */
 class DashboardViewModel : ViewModel() {
 
-    private val contract by contract(
+    private val contract by contract<Intent, State, Event>(
         initState = State(),
         handleStrategy = HandleStrategy.HYBRID,
         groupTagSelector = GroupTagSelector { intent: Intent ->
@@ -48,7 +48,7 @@ class DashboardViewModel : ViewModel() {
         // Section 3 - Grouped (per-category flatMapConcat, cross-category merge)
         register(::handleLoadCategory)
         // Utility
-        register(::handleClearLog)
+        registerSingle(::handleClearLog)
     }
 
     val stateFlow: StateFlow<State> = contract.stateFlow

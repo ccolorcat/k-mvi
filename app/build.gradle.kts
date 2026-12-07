@@ -1,11 +1,12 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.jetbrains.kotlin.android)
 }
 
 android {
     namespace = "cc.colorcat.mvi.sample"
-    compileSdk = libs.versions.compileSdk.get().toInt()
+    compileSdk {
+        version = release(libs.versions.compileSdk.get().toInt())
+    }
 
     defaultConfig {
         applicationId = "cc.colorcat.mvi.sample"
@@ -27,10 +28,6 @@ android {
     compileOptions {
         sourceCompatibility(libs.versions.java.get())
         targetCompatibility(libs.versions.java.get())
-    }
-
-    kotlinOptions {
-        jvmTarget = libs.versions.java.get()
     }
 
     buildFeatures {

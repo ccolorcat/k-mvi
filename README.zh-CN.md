@@ -90,11 +90,12 @@ sealed interface CounterContract {
 ```kotlin
 // 为简洁起见，CounterContract.State / Event / Intent / PartialChange（及 COUNT_* 常量）已被 import。
 class CounterViewModel : ViewModel() {
-    // 为每个 Intent 类型注册一个 handler；Intent 类型由各自的引用推断得出。
+    // registerSingle：同步 handler，只返回一个 PartialChange。
+    // register：返回 Flow 的 handler，用于异步或多阶段处理。
     private val contract by contract(initState = State()) {
-        register(::handleIncrement) // 同步，单个 PartialChange
-        register(::handleDecrement) // 同步，单个 PartialChange
-        register(::handleReset)     // 异步，Flow<PartialChange>
+        registerSingle<Intent.Increment> { handleIncrement(it) }
+        registerSingle<Intent.Decrement> { handleDecrement(it) }
+        register(Intent.Reset::class.java, IntentHandler { handleReset(it) })
     }
 
     val stateFlow: StateFlow<State> = contract.stateFlow
@@ -569,7 +570,7 @@ class MyViewModel : ViewModel() {
 - 无需异步操作
 - 状态更新逻辑自包含
 
-#### 使用 register() 方法
+#### 使用 registerSingle() 和 register()
 
 另一种方式，使用显式注册：
 
@@ -577,11 +578,10 @@ class MyViewModel : ViewModel() {
 private val contract by contract(
     initState = MyState()
 ) {
-    // Intent 类型由各自的 handler 引用推断得出。
-    register(::handleIncrement)
-    register(::handleDecrement)
-    // 也可以显式传入类型（便于 Java 风格 API）：
-    // register(IncrementIntent::class.java, ::handleIncrement)
+    registerSingle<IncrementIntent> { handleIncrement(it) }
+    registerSingle<DecrementIntent> { handleDecrement(it) }
+    // 返回 Flow 的 handler 需要显式包装：
+    register(ResetIntent::class.java, IntentHandler { handleReset(it) })
 }
 ```
 
@@ -1294,8 +1294,8 @@ shrink、optimize 和 obfuscate 库与应用的 MVI 类型。
 ## 环境要求
 
 - Android API 24+（Android 7.0）
-- Kotlin 1.9.10+
-- Coroutines 1.6.0+
+- Kotlin 2.2.10+
+- Coroutines 1.11.0+
 
 ## 依赖
 

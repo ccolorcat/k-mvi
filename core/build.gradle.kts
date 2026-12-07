@@ -1,13 +1,14 @@
 plugins {
     alias(libs.plugins.android.library)
-    alias(libs.plugins.jetbrains.kotlin.android)
     id("maven-publish")
 }
 
 android {
 //    namespace = "cc.colorcat.mvi"
     namespace = libs.versions.groupId.get()
-    compileSdk = libs.versions.compileSdk.get().toInt()
+    compileSdk {
+        version = release(libs.versions.compileSdk.get().toInt())
+    }
 
     defaultConfig {
         minSdk = libs.versions.minSdk.get().toInt()
@@ -26,10 +27,6 @@ android {
     compileOptions {
         sourceCompatibility(libs.versions.java.get())
         targetCompatibility(libs.versions.java.get())
-    }
-
-    kotlinOptions {
-        jvmTarget = libs.versions.java.get()
     }
 
     publishing {
@@ -71,7 +68,7 @@ afterEvaluate {
                 artifactId = project.name
                 version = libs.versions.versionName.get()
 
-                from(components["release"])
+                from(components["default"])
 
                 pom {
                     name.set("K-MVI Core")

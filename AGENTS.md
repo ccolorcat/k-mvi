@@ -113,7 +113,7 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 | `ContractConfig` | per-contract `intentQueue`, `snapshotBufferCapacity` (default 64), `eventBufferCapacity` (default 16) |
 | `IntentQueueConfig` | Nested dispatch queue config: capacity (default 256) + `onBufferOverflow` (default SUSPEND) |
 | `IntentHandler<I,S,E>` | `fun interface`; `handle(intent): Flow<PartialChange>` |
-| `IntentHandlerScope` | DSL for `register<MyIntent> { ... }` |
+| `IntentHandlerScope` | DSL for `registerSingle<MyIntent> { ... }` and `register(handler: IntentHandler)` |
 | `IntentTransformer<I,S,E>` | `fun interface`; `Flow<I>` → `Flow<PartialChange>` |
 | `KMvi` | Global config singleton; `KMvi.configure { copy(...) }` |
 | `HandleStrategy` | `CONCURRENT`, `SEQUENTIAL`, `HYBRID` |
@@ -175,14 +175,14 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 ### Two Contract APIs
 
 1. **Transformer-based**: `by contract(initState, transformer = ...)` — low-level, full Flow control
-2. **Handler-based**: `by contract(initState, handleStrategy = ...) { register(...) }` — high-level, recommended
+2. **Handler-based**: `by contract(initState, handleStrategy = ...) { registerSingle(...) / register(...) }` — high-level, recommended
 
 ---
 
 ## Runtime / Tooling
 
-- **Gradle**: 8.13, **Kotlin**: 1.9.10, **AGP**: 8.13.1, **Java**: 17
-- **Android**: `compileSdk=34`, `minSdk=24`, `targetSdk=34`
+- **Gradle**: 9.6.0, **Kotlin**: 2.2.10 (AGP built-in Kotlin), **AGP**: 9.5.3, **Java**: 17
+- **Android**: `compileSdk=37`, `minSdk=24`, `targetSdk=37`
 - **No Compose** — XML + ViewBinding + Navigation Component
 - **No DI** — constructor + `ViewModel.contract()` + `KMvi` global config
 - **Publishing**: Maven Publish → GitHub Packages (`maven.pkg.github.com/ccolorcat/k-mvi`); also Maven Central

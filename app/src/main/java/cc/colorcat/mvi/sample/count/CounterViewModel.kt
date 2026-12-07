@@ -2,6 +2,7 @@ package cc.colorcat.mvi.sample.count
 
 import android.util.Log
 import androidx.lifecycle.ViewModel
+import cc.colorcat.mvi.IntentHandler
 import cc.colorcat.mvi.contract
 import cc.colorcat.mvi.sample.count.CounterContract.Companion.COUNT_MAX
 import cc.colorcat.mvi.sample.count.CounterContract.Companion.COUNT_MIN
@@ -47,15 +48,14 @@ class CounterViewModel : ViewModel() {
     /**
      * MVI contract initialized with the default [State].
      *
-     * Each handler is registered against its concrete intent type. `register` infers that type
-     * from the handler reference, so a plain method reference is enough; the synchronous handlers
-     * return a [PartialChange] and the async one returns `Flow<PartialChange>`.
+     * Each handler is registered against its concrete intent type. Synchronous handlers use
+     * [registerSingle], while Flow-returning handlers are explicitly wrapped in [IntentHandler].
      */
-    private val contract by contract(
+    private val contract by contract<Intent, State, Event>(
         initState = State(),
     ) {
-        register(::handleIncrement) // synchronous, single PartialChange
-        register(::handleDecrement) // synchronous, single PartialChange
+        registerSingle(::handleIncrement) // synchronous, single PartialChange
+        registerSingle(::handleDecrement) // synchronous, single PartialChange
         register(::handleReset)     // asynchronous, Flow<PartialChange>
     }
 

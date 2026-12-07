@@ -93,7 +93,7 @@ value class IntentHandlerScope<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event>(
     /**
      * Registers a handler that returns one [Mvi.PartialChange].
      */
-    inline fun <reified T : I> register(noinline handler: (intent: T) -> Mvi.PartialChange<S, E>) {
+    inline fun <reified T : I> registerSingle(noinline handler: (intent: T) -> Mvi.PartialChange<S, E>) {
         registry.register(T::class.java) { intent ->
             flow { emit(handler(intent)) }
         }

@@ -130,7 +130,7 @@ class IntentHandlersTest {
     fun `single change register runs handler when returned flow is collected`() = runBlocking {
         var calls = 0
         val delegate = IntentHandlerDelegate<TestIntent, TestState, TestEvent>(defaultHandler = null)
-        IntentHandlerScope(delegate).register<TestIntent.Increment> {
+        IntentHandlerScope(delegate).registerSingle<TestIntent.Increment> {
             calls++
             Mvi.PartialChange { snapshot -> snapshot.updateState { copy(value = "collected") } }
         }

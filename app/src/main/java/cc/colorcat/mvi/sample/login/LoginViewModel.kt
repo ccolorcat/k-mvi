@@ -30,7 +30,7 @@ import kotlin.random.Random
  * 4. **Clear Flow**: Intent → Handler → PartialChange flow is obvious
  *
  * **Comparison with Counter Sample:**
- * - Counter: Uses `register(::handleIncrement)` for each intent type (distributed)
+ * - Counter: Uses `registerSingle<IntentType> { ... }` for each intent type (distributed)
  * - Login: Uses `defaultHandler = ::dispatchIntent` with when expression (centralized)
  *
  * **When to use each pattern:**
