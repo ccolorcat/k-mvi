@@ -340,7 +340,7 @@ class InternalExtensionsTest {
 
         val results = flow {
             emit(TaggedIntent("race", 1))
-        }.groupHandleWithHook(
+        }.groupHandle(
             config = HybridStrategyConfig(
                 groupChannelCapacity = 1,
                 groupCountWarningThreshold = Int.MAX_VALUE,

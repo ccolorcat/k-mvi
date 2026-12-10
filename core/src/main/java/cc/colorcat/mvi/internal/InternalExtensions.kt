@@ -6,7 +6,6 @@ import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.Mvi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DelicateCoroutinesApi
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.currentCoroutineContext
@@ -109,7 +108,6 @@ private class FillMonitor(private val tag: Any, private val capacity: Int) {
  * The channel is valid only while its consumer flow is active. The owner must close it when that
  * flow completes; intents already buffered but not consumed at that point may be discarded.
  */
-@OptIn(ExperimentalCoroutinesApi::class)
 internal class GroupChannel<I>(tag: Any, capacity: Int) {
     val channel = Channel<I>(capacity)
 
@@ -122,17 +120,11 @@ internal class GroupChannel<I>(tag: Any, capacity: Int) {
         else -> null
     }
 
-    fun onBuffered() {
-        fillMonitor?.onBuffered()
-    }
+    fun onBuffered() = fillMonitor?.onBuffered()
 
-    fun onWillSuspend() {
-        fillMonitor?.onWillSuspend()
-    }
+    fun onWillSuspend() = fillMonitor?.onWillSuspend()
 
-    fun onConsumed() {
-        fillMonitor?.onConsumed()
-    }
+    fun onConsumed() = fillMonitor?.onConsumed()
 
     fun close(cause: Throwable?) = channel.close(cause)
 }
@@ -180,31 +172,26 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
     while (true) {
         // Try a non-blocking send first so a full channel can be diagnosed before suspending.
         val result = group.channel.trySend(intent)
-        when {
-            result.isSuccess -> {
-                group.onBuffered()
-                return
-            }
+        if (result.isClosed) {
+            reopenAfterClose(result.exceptionOrNull())
+            continue
+        }
 
-            result.isClosed -> {
-                reopenAfterClose(result.exceptionOrNull())
-            }
-
-            else -> {
-                group.onWillSuspend()
-                try {
-                    group.channel.send(intent)
-                } catch (t: Throwable) {
-                    // The channel can close after trySend reports capacity is available.
-                    reopenAfterClose(t)
-                    continue
-                }
-                // Keep this outside the send try: a monitoring/logging failure must not be
-                // mistaken for a channel close and must never resend an already delivered intent.
-                group.onBuffered()
-                return
+        if (!result.isSuccess) {
+            group.onWillSuspend()
+            try {
+                group.channel.send(intent)
+            } catch (t: Throwable) {
+                // The channel can close after trySend reports capacity is available.
+                reopenAfterClose(t)
+                continue
             }
         }
+
+        // Keep this outside the send try: a monitoring/logging failure must not be
+        // mistaken for a channel close and must never resend an already delivered intent.
+        group.onBuffered()
+        return
     }
 }
 
@@ -224,21 +211,13 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
  * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
  * routing coroutine, so a full group channel blocks routing for every group. The caller must
  * flatten the outer Flow with high concurrency, for example `flattenMerge(Int.MAX_VALUE)`.
+ *
+ * @param beforeSend Internal test hook invoked after resolving a group and before sending.
  */
 internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
     config: HybridStrategyConfig,
     tagSelector: (I) -> Any,
-    handler: Flow<I>.(tag: Any) -> Flow<R>,
-): Flow<Flow<R>> = groupHandleWithHook(config, tagSelector, {}, handler)
-
-/**
- * [groupHandle] with an internal hook invoked after resolving a group and before sending.
- * Production callers should use [groupHandle].
- */
-internal fun <I : Mvi.Intent, R> Flow<I>.groupHandleWithHook(
-    config: HybridStrategyConfig,
-    tagSelector: (I) -> Any,
-    beforeSend: (GroupChannel<I>) -> Unit,
+    beforeSend: (GroupChannel<I>) -> Unit = {},
     handler: Flow<I>.(tag: Any) -> Flow<R>,
 ): Flow<Flow<R>> = flow {
     // Both the routing coroutine and completed group flows mutate this map.
