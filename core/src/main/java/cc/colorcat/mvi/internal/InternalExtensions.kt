@@ -35,7 +35,7 @@ private const val PERCENT_BASE = 100
  * The chain is walked because kotlinx.coroutines may resume a suspended send with a
  * stack-trace-recovered copy of the close cause whose own cause is the original exception.
  */
-internal fun Throwable?.isRecoverableGroupCloseCause(): Boolean {
+internal fun Throwable?.isRecoverableCloseCause(): Boolean {
     if (this == null || this is ClosedSendChannelException) return true
     if (this !is CancellationException) return false
     var current: Throwable? = cause
@@ -79,7 +79,7 @@ private class FillMonitor(private val tag: Any, private val capacity: Int) {
         }
     }
 
-    fun onWillSuspend() {
+    fun onFull() {
         if (fullWarned.compareAndSet(false, true)) {
             logger.w(TAG) {
                 "HYBRID group ${tag.tagLabel} channel is FULL at trySend (capacity=$capacity). " +
@@ -102,7 +102,7 @@ private class FillMonitor(private val tag: Any, private val capacity: Int) {
  *
  * A monitor is installed for [Channel.BUFFERED] (using the resolved default buffered capacity) and
  * for positive bounded capacities. [Channel.UNLIMITED], [Channel.RENDEZVOUS], [Channel.CONFLATED],
- * and non-positive capacities install no monitor, so [onBuffered], [onWillSuspend], and
+ * and non-positive capacities install no monitor, so [onBuffered], [onFull], and
  * [onConsumed] are no-ops.
  *
  * The channel is valid only while its consumer flow is active. The owner must close it when that
@@ -122,7 +122,7 @@ internal class GroupChannel<I>(tag: Any, capacity: Int) {
 
     fun onBuffered() = fillMonitor?.onBuffered()
 
-    fun onWillSuspend() = fillMonitor?.onWillSuspend()
+    fun onFull() = fillMonitor?.onFull()
 
     fun onConsumed() = fillMonitor?.onConsumed()
 
@@ -162,7 +162,7 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
     suspend fun reopenAfterClose(cause: Throwable?) {
         // Cancellation must win over a close cause when both race.
         currentCoroutineContext().ensureActive()
-        if (cause != null && !cause.isRecoverableGroupCloseCause()) throw cause
+        if (cause != null && !cause.isRecoverableCloseCause()) throw cause
         if (retried) throw completedBeforeAccepting(cause)
         retried = true
         onStale(group)
@@ -178,7 +178,7 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
         }
 
         if (!result.isSuccess) {
-            group.onWillSuspend()
+            group.onFull()
             try {
                 group.channel.send(intent)
             } catch (t: Throwable) {
@@ -269,12 +269,12 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
                             "Group flow completed normally and was removed: ${tag.tagLabel}"
                         }
 
-                        closeCause.isRecoverableGroupCloseCause() -> logger.d(TAG) {
-                            "Group flow aborted and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticTypeName}"
+                        closeCause.isRecoverableCloseCause() -> logger.d(TAG) {
+                            "Group flow aborted and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
                         }
 
                         else -> logger.d(TAG) {
-                            "Group flow failed and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticTypeName}"
+                            "Group flow failed and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
                         }
                     }
                 }

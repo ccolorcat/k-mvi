@@ -146,22 +146,22 @@ class InternalExtensionsTest {
     fun `recoverable group close causes are classified correctly`() {
         val noCause: Throwable? = null
 
-        assertTrue(noCause.isRecoverableGroupCloseCause())
-        assertTrue(ClosedSendChannelException("closed").isRecoverableGroupCloseCause())
-        assertTrue(CancellationException("flow aborted").isRecoverableGroupCloseCause())
+        assertTrue(noCause.isRecoverableCloseCause())
+        assertTrue(ClosedSendChannelException("closed").isRecoverableCloseCause())
+        assertTrue(CancellationException("flow aborted").isRecoverableCloseCause())
         assertTrue(
             CancellationException(
                 "channel cancelled",
                 CancellationException("nested cancellation"),
-            ).isRecoverableGroupCloseCause(),
+            ).isRecoverableCloseCause(),
         )
         assertFalse(
             CancellationException(
                 "consumer failed",
                 IllegalStateException("handler failure"),
-            ).isRecoverableGroupCloseCause(),
+            ).isRecoverableCloseCause(),
         )
-        assertFalse(IllegalStateException("unexpected failure").isRecoverableGroupCloseCause())
+        assertFalse(IllegalStateException("unexpected failure").isRecoverableCloseCause())
     }
 
     @Test

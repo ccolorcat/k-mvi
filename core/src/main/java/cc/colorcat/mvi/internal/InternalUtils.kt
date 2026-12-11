@@ -1,6 +1,5 @@
 package cc.colorcat.mvi.internal
 
-import cc.colorcat.mvi.Mvi
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 
@@ -34,16 +33,10 @@ internal val Any.tagLabel: String
     get() = "tag(type=${javaClass.name}, hash=${Integer.toHexString(hashCode())})"
 
 /**
- * Class-only diagnostic type name. Never includes instance field data.
+ * Class-only diagnostic name for logs. Never includes instance field data.
  */
-internal val Any.diagnosticTypeName: String
+internal val Any.diagnosticName: String
     get() = this::class.qualifiedName ?: javaClass.name
-
-/**
- * Class-only diagnostic name for logs. Never includes intent field data.
- */
-internal val Mvi.Intent.diagnosticName: String
-    get() = diagnosticTypeName
 
 /**
  * Resolves the capacity used by [Channel.BUFFERED] for diagnostics.
