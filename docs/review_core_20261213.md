@@ -1,0 +1,232 @@
+Status: IN_PROGRESS
+
+# K-MVI `core` 模块审查报告
+
+- 审查范围：`core/` 模块（`core/src/main` 全部 20 个 Kotlin 源码文件及其 KDoc/行内注释、`core/src/test`、`core/src/androidTest`、`core/build.gradle.kts`、`core/consumer-rules.pro`），以及与 core 行为直接绑定的仓库文档（`README.md`、`README.zh-CN.md`、`AGENTS.md` 中描述 core 的部分）
+- 输出形式：Markdown 文件 `docs/review_core_20261213.md`
+- 生成日期：2026-12-13
+
+## 摘要
+
+- 审查方法：只读审查。通读 core 全部主源码与测试源码，按“实现 ↔ KDoc/行内注释 ↔ README/AGENTS 描述”三方交叉核对；对取消与并发路径做最小必要的跨文件追踪（`ReactiveContractImpl` → `IntentTransformers` → `InternalExtensions`）。
+- 已运行检查：只读的路径与行数统计、`git log` / `git status`、基于正则的未使用 import 扫描。未修改任何项目文件。
+- 未运行检查及原因：未执行 `./gradlew :core:test`、`lint`、`assemble`。本次为只读审查，构建与测试属于有状态且较慢的操作；结论均基于源码与测试代码阅读，其中 1 条（HYBRID 取消传播）标注了需要用测试确认的环节。
+- 范围限制：未审查 `app/` 示例模块的代码与 UI；未展开 kotlinx-coroutines / AndroidX 框架内部实现（按只读审查约定视为不透明）；未联网核对 Maven Central 上已发布的版本号。
+- 总体结论：core 的实现质量与注释质量整体较高——管线失败语义、group 生命周期、诊断日志都有针对性的 KDoc 与测试，未发现高危缺陷。问题集中在三处：(1) HYBRID（默认策略）下 handler 取消的语义与文档及其他策略不一致，且缺少测试；(2) 公共 API（`MviCollects`、`ViewModel.contract(...)` 工厂、`unregister`）缺少测试覆盖；(3) 中英 README 与实现/KDoc 存在若干实质差异（监控阈值说明、双标记 intent 行为、`groupCountWarningThreshold`、默认 Logger 在 JVM 单测中的陷阱、安装版本号）。
+- 审查建议：优先处理 Bug 1 与 Test 2（先用测试钉住 HYBRID 取消语义，再决定修代码还是修文档），其次补齐 Doc 1 / Doc 2 / Doc 3 的文档差异，最后按需处理测试隔离与命名/风格类低优先级项。
+- 严重性计数：🔴 0 / 🟠 0 / 🟡 8 / 🔵 17 / ⚪ 2
+
+## Findings
+
+### Bug
+
+- 🟡 Bug 1. [Medium] `core/src/main/java/cc/colorcat/mvi/internal/InternalExtensions.kt:38-45, 259-283`（关联 `IntentTransformers.kt:59-62`、`IntentHandlers.kt:23-24`、`KMvi.kt:10-11`）
+  - 问题：HYBRID 策略下，handler Flow 以“纯取消异常链”结束时（例如 handler 内 `withTimeout` 超时），`isRecoverableCloseCause()` 把它判定为可恢复的 group 结束：`openGroup` 的 `onCompletion` 用该 cause 关闭 group channel、移除注册，只写 DEBUG 日志；`handleWithRetry` 的 `retryWhen` 对 `CancellationException` 不重试；整条路径不调用 `FatalErrorHandler`。而 CONCURRENT / SEQUENTIAL 下同样的异常会进入 `CoreReactiveContract` 的 `catch` 并触发 fatal（`ReactiveContractImplTest.kt:260` 的用例钉住了这一行为）。
+  - 影响：同一份 handler 代码在默认策略下可能静默丢弃该 Intent、group 被重新打开，且在默认 WARN 阈值下没有任何日志；在 CONCURRENT / SEQUENTIAL 下 contract 则直接终止。`IntentHandler.handle` KDoc（“Escaping cancellation is fatal while the contract scope is active”）、`RetryPolicy` KDoc、`README.md:1220-1223` 与 `AGENTS.md` 的“逃逸取消即 fatal”描述都没有覆盖这一差异。
+  - 建议：二选一并保持文档一致：(a) 若坚持“逃逸取消即 fatal”，在 `openGroup` 的 `onCompletion` 中区分“路由/父 scope 取消”与“group 内部 handler 取消”，后者在 scope 活跃时把 cause 传播到 fatal 路径；(b) 若确认 HYBRID 下取消应视为可恢复，则在 `Mvi.Intent` / `IntentHandler` / `RetryPolicy` 的 KDoc 与两个 README 中明确写出“仅 CONCURRENT / SEQUENTIAL 视为 fatal，HYBRID 按 group 可恢复处理”，并把该 Intent 的丢弃提升为 WARN 级别日志。
+  - 依据：`InternalExtensions.kt:38-45`（cause 链只含 `CancellationException` 时返回 true）；`InternalExtensions.kt:259-283`（可恢复 cause 仅 `logger.d`）；`IntentTransformers.kt:59-62`（`cause !is CancellationException && ...`）；`InternalExtensions.kt:198-216` 的 `groupHandle` KDoc 写明“group consumer 被无 cause 取消时重新打开 group 并重试一次”。**待确认环节**：该取消是否还会经 `flattenMerge` 的子协程冒泡到 `CoreReactiveContract.catch`，取决于 `ChannelFlowMerge` 对子协程 `CancellationException` 的处理（结构化并发下子协程取消通常不影响父协程）；本次未运行测试验证，建议先补一条 HYBRID 取消用例确认实际行为，再决定修代码还是修文档。
+
+### Design
+
+- 🟡 Design 1. [Medium] `core/src/main/java/cc/colorcat/mvi/MviViewModels.kt:23-52, 55-86`
+  - 问题：两个公共 `ViewModel.contract(...)` 工厂返回 `ReactiveContractLazy`，其实现是 `lazy(LazyThreadSafetyMode.NONE, create)`（第 86 行）。“非线程安全”这一约束只写在 `internal` 类 `ReactiveContractLazy` 的 KDoc 上（第 82-83 行），公共工厂的 KDoc 只说 “created on first access”。
+  - 影响：`dispatch()` 是非阻塞的、可在任意线程调用（README 与 `DispatchResult` 文档都鼓励从 UI 回调直接 dispatch）。若后台线程与主线程同时首次访问 `by contract(...)`，可能创建两个 contract 实例：其中一个被丢弃，但它已启动完整管线（eager `stateIn` + `shareIn`），造成重复处理与状态分裂，且被丢弃实例的 intent 永远不会被消费。
+  - 建议：改为 `LazyThreadSafetyMode.SYNCHRONIZED`（或 `PUBLICATION`），成本极低且不改变单线程语义；或在两个公共工厂的 KDoc 与 README Quick Start 中明确“`contract` 必须在主线程首次访问”。
+  - 依据：`MviViewModels.kt:84-86` 使用 `LazyThreadSafetyMode.NONE`；公共 KDoc（`MviViewModels.kt:12-22`、`42-54`）未提线程约束；`ReactiveContractImpl.kt` 的 `dispatch` 只用 `trySend`，未做线程约束。
+
+- 🔵 Design 2. [Low] `core/src/main/java/cc/colorcat/mvi/MviCollects.kt:167-178`
+  - 问题：`dispatchWithLifecycle` 的 `dispatch` 参数类型是 `(I) -> Unit`，`contract.dispatch(intent)` 返回的 `DispatchResult` 被直接丢弃。
+  - 影响：入口队列满（`Full`）或 contract 已终止（`Unavailable`）时，UI 层拿不到信号，也无法据此重试或降级；这与 README 反复强调的“检查 `trySend(...)` 结果，避免静默丢弃”不一致。
+  - 建议：把参数改为 `(I) -> DispatchResult`（或 `(I) -> Unit` + 可选 `onResult` 回调）；至少在 KDoc 中写明结果被丢弃。
+  - 依据：`MviCollects.kt:170-178`；`DispatchResult.kt:19-22` 明确 `Full` 是“可稍后重试”的瞬态结果；`README.md:865-889` 要求检查 `trySend` 结果。
+
+- 🔵 Design 3. [Low] `core/src/main/java/cc/colorcat/mvi/HandleStrategies.kt:62-84`
+  - 问题：`HybridStrategyConfig` 是普通类（只有手写 `toString()`），而同类配置 `ContractConfig`、`IntentQueueConfig`、`KMvi.Configuration` 都是 data class。
+  - 影响：`HybridStrategyConfig` 没有 `equals`/`hashCode`，使 `KMvi.Configuration`（data class）的相等性在该字段上退化为 identity；日志与测试中比较配置需要逐字段比较。手写 `toString()` 说明作者意识到它会进日志，但值语义缺失与其他配置类不一致。
+  - 建议：改为 `data class`（保留自定义 `toString()`）或显式实现 `equals`/`hashCode`；若刻意保持 identity 语义，在 KDoc 中说明。
+  - 依据：`HandleStrategies.kt:62-84`（无 `data` 修饰、无 equals/hashCode）；`ContractConfig.kt:12`、`IntentQueueConfig.kt:19`、`KMvi.kt:66` 均为 data class，且 `Configuration.toString()` 包含 `hybridStrategyConfig`。
+
+- 🔵 Design 4. [Low] `core/src/main/java/cc/colorcat/mvi/internal/InternalExtensions.kt:215-221, 301`
+  - 问题：`groupHandle` 的生产签名里带有 `beforeSend: (GroupChannel<I>) -> Unit = {}` 测试钩子（KDoc 标注 “Internal test hook”），每次路由都会调用。
+  - 影响：生产路径为测试保留了一个可注入旁路；虽然 `internal` 可见性限制了外部使用，但它把“解析 group 之后、发送之前”这一时序固化为可被测试改写的契约，增加后续重构约束。
+  - 建议：若仍有必要，把钩子收敛为更小的接缝（例如仅在 `GroupChannel` 上暴露可注入的 `onBeforeSend`），或改用 `Channel` / `CompletableDeferred` 在测试中构造竞态。
+  - 依据：`InternalExtensions.kt:215-221`（参数声明）、`InternalExtensions.kt:301`（调用点）；唯一使用方是 `InternalExtensionsTest.kt` 的 `groupHandle reopens group closed between lookup and send without duplicate delivery`。
+
+- ⚪ Design 5. [Info] `core/build.gradle.kts`
+  - 问题：作为发布到 Maven Central / GitHub Packages 的库模块，未启用 Kotlin `explicitApi()`，公共 API 没有强制显式可见性与返回类型。
+  - 影响：新增公共声明时容易漏掉 `public` / 返回类型，也更容易无意中把实现细节暴露为 API（本次未发现实际误暴露）。
+  - 建议：评估在 `core` 启用 `kotlin { explicitApi() }`（或 `explicitApiWarning()`），配合已有 KDoc 形成 API 守门。
+  - 依据：`core/build.gradle.kts` 无 `kotlin {}` / `explicitApi` 配置；`MviViewModels.kt:23`、`Contracts.kt:43` 等公共声明均未标注显式可见性。
+
+### Test
+
+- 🟡 Test 1. [Medium] `core/src/main/java/cc/colorcat/mvi/MviCollects.kt`（全部公共 API）
+  - 问题：`collectState`、`collectEvent`、`StateCollector.collectProperty/collectWhole`、`EventCollector.collectTyped/collectAll`、顶层 `collectProperty`（`:80`）、`collectTyped`（`:160`）、`dispatchWithLifecycle`（`:170`）、`launchWithLifecycle`（`:183`）没有任何测试；`core/src/test` 的 16 个测试类中没有引用 `MviCollects` 的用例。
+  - 影响：这层直接决定 UI 何时开始收集 state/event（`repeatOnLifecycle` + 默认 `STARTED`），也是 README 中“eventFlow 无 replay，必须等 collector 真正活跃后再 dispatch”这一关键约束的落点；一旦 `repeatOnLifecycle` 语义、SupervisorJob 父子关系或 `distinctUntilChanged` 去重行为出错，只会在真机上暴露。
+  - 建议：至少为 `StateCollector` / `EventCollector` 的去重与类型过滤、`launchWithLifecycle` 的生命周期重启行为补 JVM 测试（`LifecycleRegistry` + `TestLifecycleOwner`，或 `testOptions.unitTests.isReturnDefaultValues = true`），并为 `dispatchWithLifecycle` 补一条“结果被丢弃”的行为测试。
+  - 依据：`core/src/test` 下无 `MviCollects` 相关测试类；`AGENTS.md` 的测试覆盖表也未列出 `MviCollects`。
+
+- 🟡 Test 2. [Medium] `core/src/test/java/cc/colorcat/mvi/internal/ReactiveContractImplTest.kt:260`、`InternalExtensionsTest.kt`
+  - 问题：HYBRID 策略下 handler Flow 以取消异常结束的行为没有测试。现有取消相关用例只有 SEQUENTIAL 的 `active handler cancellation invokes fatalErrorHandler and makes contract unavailable`（`ReactiveContractImplTest.kt:260`）与外层取消的 `groupHandle cancellation does not log failure`（`InternalExtensionsTest.kt`），都不覆盖“group 内部 handler 取消”。
+  - 影响：Bug 1 描述的语义差异处于未定义状态；未来对 `isRecoverableCloseCause`、`flattenMerge` 版本、group 生命周期的任何调整都可能静默改变行为。
+  - 建议：补一条 HYBRID 用例（handler 内 `withTimeout` 超时），断言当前实现的实际结果（contract 是否终止、该 Intent 是否被重试、是否调用 `FatalErrorHandler`、日志级别），并在修复 Bug 1 后作为回归测试保留。
+  - 依据：`ReactiveContractImplTest.kt:260-297`（SEQUENTIAL 取消 → fatal）；`InternalExtensionsTest.kt` 的取消用例只覆盖外层 `cancelAndJoin`；无 HYBRID 取消用例。
+
+- 🟡 Test 3. [Medium] `core/src/test/java/cc/colorcat/mvi/internal/ReactiveContractImplTest.kt:84-97`、`IntentTransformersTest.kt:69-77`、`IntentHandlersTest.kt:27-36`
+  - 问题：`KMvi` 是进程级单例，测试类之间共享同一 JVM。`ReactiveContractImplTest` 的 `@After tearDown` 写的是 `KMvi.configure { this }`——把当前配置原样写回，等于没有重置；其 `@Before` 与 `IntentTransformersTest`、`IntentHandlersTest` 的 `@Before` 都用 `copy(...)` 只覆盖部分字段。`AGENTS.md` 明确要求修改 `KMvi` 配置的测试在 `@Before` 用 `KMvi.configure { KMvi.Configuration() }` 完整重置。
+  - 影响：配置会跨测试、跨类泄漏。例如 `ReactiveContractImplTest.kt:443` 的 `per contract fatalErrorHandler overrides global fatalErrorHandler` 把全局 `errorHandler` 换成会 rethrow 的记录器，`:880`、`:919` 的用例改写全局 `contractConfig` / `logger`；后续用例与后续测试类（用 `copy` 继承）都会带着这些值。目前因为每个用例都显式传了 `errorHandler` 等参数而未失败，但这是顺序依赖的隐患，用例增删或执行顺序变化后可能变成偶发失败。
+  - 建议：三个类统一改为 `@Before { KMvi.configure { KMvi.Configuration(logger = ...) } }`（完整重置），删除无效的 `@After tearDown`（或改为完整重置）；保留 `KMviTest.kt:26-30`、`InternalExtensionsTest.kt:86-89`、`ScratchReviewTest.kt` 已有的完整重置写法作为参照。
+  - 依据：`ReactiveContractImplTest.kt:95-97`（`KMvi.configure { this }`）、`:85-93`、`IntentTransformersTest.kt:70-77`、`IntentHandlersTest.kt:28-36`（均为 `copy`）；`KMviTest.kt:26-30` 与 `InternalExtensionsTest.kt:86-89` 为完整重置的正例；`AGENTS.md` “Coding Conventions”。
+
+- 🔵 Test 4. [Low] `core/src/main/java/cc/colorcat/mvi/IntentHandlers.kt:43, 60, 119-128`
+  - 问题：`IntentHandlerRegistry.unregister` 与 `IntentHandlerScope.unregister`（含 reified 重载）是公共 API，`core/src/test` 中没有任何用例（grep `unregister` 只命中 “unregistered intent” 类用例名）。
+  - 影响：注册表的移除语义（按精确 class 移除、移除不存在的类型不抛异常、移除后回退到 `defaultHandler`）没有回归保护。
+  - 建议：在 `IntentHandlersTest` 补 2-3 条用例，覆盖“移除后回退 default”“移除不存在的类型”“reified 与 `Class` 重载等价”。
+  - 依据：`IntentHandlers.kt:43`、`:60`、`:119-128`；`core/src/test` 中无 `unregister(` 调用。
+
+- 🔵 Test 5. [Low] `core/src/main/java/cc/colorcat/mvi/MviViewModels.kt:23-86`
+  - 问题：两个公共工厂 `ViewModel.contract(...)` 没有集成测试；`ReactiveContractLazyTest` 只用 mock contract 验证 `Lazy` 的缓存语义，`StrategyReactiveContract` 是被直接构造测试的。
+  - 影响：工厂层的默认值接线（`KMvi.contractConfig` / `handleStrategy` / `retryPolicy` / `errorHandler` 的默认参数）、`setup` DSL 在 contract 创建后执行一次的时序没有回归保护；Design 1 描述的线程安全约束也无测试。
+  - 建议：补一条 `ViewModel` + `Dispatchers.setMain` 的集成用例，覆盖“默认参数取自 `KMvi`”“`setup` 只执行一次”“首次访问前无法 dispatch”。
+  - 依据：`MviViewModels.kt:23-52`、`:55-82`；`ReactiveContractLazyTest.kt` 全部用例使用 `createMockContract`。
+
+- 🔵 Test 6. [Low] `core/src/test/java/cc/colorcat/mvi/LoggerTest.kt:16-33, 81-92, 106-140`
+  - 问题：`Logger(threshold)` 工厂（真正写 `android.util.Log` 的实现）没有被测试：`default logger is created with WARN threshold`、`logger with DEBUG threshold`、`logger with ERROR threshold` 三个用例只做 `assertNotNull`；`factory with threshold skips below threshold` 与 `factory with VERBOSE threshold passes all` 实际是重新实现了一遍阈值逻辑，没有触达工厂。另外 `message lambda is lazy - not evaluated if not needed`（`:81`）的注释（“lambda still evaluated because log always receives it”）与断言 `assertFalse(called)` 相互矛盾。
+  - 影响：默认 Logger 的阈值过滤、ASSERT 分支（`Log.println` + stackTrace 拼接）与“长消息不拆分”的行为没有回归保护；矛盾注释会误导后续维护者。
+  - 建议：把阈值过滤测试改为对真实工厂断言（需要 `testOptions.unitTests.isReturnDefaultValues = true`、Robolectric 或 `Log` 替身），或明确注释“工厂行为依赖 Android Log，仅在 instrumented test 覆盖”；同时修正或删除 `message lambda is lazy` 的矛盾注释。
+  - 依据：`LoggerTest.kt:16-33`（仅 `assertNotNull`）、`:106-140`（自建 logger 模拟阈值）、`:81-92`（注释与断言矛盾）；`Logger.kt:38-53` 的工厂实现未被任何测试调用。
+
+- 🔵 Test 7. [Low] `core/src/main/java/cc/colorcat/mvi/MviExtensions.kt:53-113`
+  - 问题：`doOnClick`、`doOnLongClick`、`doOnCheckedChange`、`doOnAfterTextChanged` 四个 View 扩展无测试；`MviExtensionsTest.kt` 只覆盖 `asSingleFlow` 与 `debounceLeading`。
+  - 影响：监听器注册/移除时机（`awaitClose` 置空）、`doOnAfterTextChanged` 的 `debounceMillis <= 0` 分支、回调 channel 满时 `trySend` 失败的行为没有回归保护。
+  - 建议：用 Robolectric 或 instrumented test 覆盖“收集开始 → 点击 → 收到 intent → 取消收集 → 监听器被移除”，以及 `debounceMillis = 0` 分支。
+  - 依据：`MviExtensions.kt:53-113`；`MviExtensionsTest.kt:15`（`MviExtensionsTest`）与 `:64`（`DebounceLeadingTest`）的用例范围。
+
+- 🔵 Test 8. [Low] `core/src/test/java/cc/colorcat/mvi/internal/ContractConfigTest.kt`、`core/src/test/java/cc/colorcat/mvi/ExampleUnitTest.kt`、`core/src/androidTest/java/cc/colorcat/mvi/ExampleInstrumentedTest.kt`
+  - 问题：`ContractConfigTest` 没有使用其他测试类都有的 `@Rule TestLogger`（`AGENTS.md` 约定“Shared `TestLogger` rule”）；`ExampleUnitTest`（`assertEquals(4, 2 + 2)`）与 `ExampleInstrumentedTest` 仍是 Android Studio 模板桩，留在发布库模块里。
+  - 影响：模板桩会稀释测试报告（`[TEST START]` 计数、覆盖率统计），并让“core 有哪些测试”变得不清晰。
+  - 建议：删除两个模板类（或替换为一条真正验证 Android 侧行为的 instrumented 用例），并给 `ContractConfigTest` 加上 `TestLogger` 规则。
+  - 依据：`ContractConfigTest.kt` 无 `@Rule`；`ExampleUnitTest.kt:11-15`；`ExampleInstrumentedTest.kt:15-21`。
+
+### Doc
+
+- 🟡 Doc 1. [Medium] `README.md:1225-1281`、`README.zh-CN.md:1076-1131`
+  - 问题：两个 README 的 “Testing” 示例在 `@Before` 里写 `KMvi.configure { KMvi.Configuration() }`，即使用默认的 `Logger()`（Android Log 后端，阈值 WARN）。文档没有提示 JVM 单测中 `android.util.Log` 是未 mock 的桩：任何 WARN / ERROR 日志（例如 `Ignoring unhandled intent`、`Intent queue full`、`Contract unavailable`）都会抛 `RuntimeException: Method w in android.util.Log not mocked`。
+  - 影响：按文档抄测试模板的使用者会遇到与业务代码无关的失败，且失败点取决于是否触发日志，不易定位。core 自己的所有测试类都在 `@Before` 注入 no-op / 记录型 logger 规避这一点，但这一点没有写进文档。
+  - 建议：在两个 README 的 Testing 章节补一句：使用 `KMvi.configure { KMvi.Configuration(logger = Logger { _, _, _, _ -> }) }`，或提示在模块 `build.gradle.kts` 中开启 `testOptions { unitTests.isReturnDefaultValues = true }`。
+  - 依据：`README.md:1241`、`README.zh-CN.md:1091`；`Logger.kt:38-53` 默认工厂直接调用 `android.util.Log`；`core/build.gradle.kts` 未配置 `testOptions`；`ReactiveContractImplTest.kt:85-93` 等所有 core 测试均注入自定义 logger。
+
+- 🟡 Doc 2. [Medium] `README.zh-CN.md:940-967` 对比 `README.md:1018-1102`
+  - 问题：中英 README 在两处出现实质内容差异。(a) `HybridStrategyConfig` 章节：英文版说明了“80% 积压告警、降到 50% 重新武装、满载并阻塞共享 router 时再次告警”“RENDEZVOUS / CONFLATED / UNLIMITED 不监控”“优先节流、检查 tag、缩短 handler，再考虑加大容量”；中文版只保留容量取值与 CONFLATED latest-wins 两条。(b) `RetryPolicy` 章节：英文版有 “What the policy can retry” 与 “Re-collection warning” 两个子节，以及 `flowOf(createChange(intent))` / `createChange(intent).asSingleFlow()` 立即求值示例；中文版压缩为要点列表 + 一段提示，缺少代码示例。
+  - 影响：以中文文档为准的读者会漏掉 HYBRID 诊断日志的语义（无法理解运行期 WARN 日志的含义与处理顺序），以及“重试边界取决于 Flow 是否冷、参数是否立即求值”这一关键陷阱。
+  - 建议：以英文版为准补齐中文版对应段落（或在中文版顶部注明“完整说明见英文版”），并把“改英文 README 必须同步中文 README”加入发布检查项。
+  - 依据：`README.md:1087-1102`（含监控阈值与处理建议）对比 `README.zh-CN.md:961-967`（仅 2 条要点）；`README.md:1028-1086` 对比 `README.zh-CN.md:940-959`。
+
+- 🟡 Doc 3. [Medium] `core/src/main/java/cc/colorcat/mvi/Mvi.kt:10-16`、`HandleStrategies.kt:62-84`、`README.md:235-248`
+  - 问题：两处公共行为在文档中缺失。(a) `Mvi.Intent` 同时实现 `Concurrent` 与 `Sequential` 的后果（每个 class 一次性 WARN + 回退到 `GroupTagSelector` 分组）只在 `IntentTransformers.kt:94-105` 的实现与 `AGENTS.md` 中说明；`Mvi.Intent` 的 KDoc 只写 “mutually exclusive”，两个 README 的 Intent 章节只列了三种情况（并发 / 顺序 / 无标记）。(b) `HybridStrategyConfig.groupCountWarningThreshold`（默认 256、达到后翻倍、`Int.MAX_VALUE` 关闭）是公共构造参数，两个 README 完全没有提及（grep 命中 0）。
+  - 影响：使用者写出双标记 intent 时无法从文档预知行为；高基数 tag 导致 active group 增长时，也找不到 `groupCountWarningThreshold` 这一可调项与告警含义。
+  - 建议：在 `Mvi.Intent` KDoc 补一句双标记回退 + WARN；在两个 README 的 Intent / HybridStrategyConfig 章节分别补上双标记行为与 `groupCountWarningThreshold` 说明。
+  - 依据：`Mvi.kt:10-16`；`IntentTransformers.kt:94-105`；`HandleStrategies.kt:62-84`（含 `DEFAULT_GROUP_COUNT_WARNING_THRESHOLD`）；`grep -c groupCountWarningThreshold README.md README.zh-CN.md` 均为 0。
+
+- 🔵 Doc 4. [Low] `README.md:1129`、`README.zh-CN.md:993`
+  - 问题：两个 README 把 `Logger` 的方法签名写作 `log(priority, tag, error, message)`，示例代码也用 `error`；实现中的参数名是 `cause`。
+  - 影响：读者按文档写自定义 logger 时，具名参数会编译失败；`error` 与 `cause` 的混用也容易让人误以为存在错误码语义。
+  - 建议：把文档与示例统一改为 `cause`（或在文档中说明 `error` 即实现中的 `cause`）。
+  - 依据：`Logger.kt:14`（`fun log(priority: Int, tag: String, cause: Throwable?, message: () -> String)`）对比 `README.md:1129`、`README.zh-CN.md:993`。
+
+- 🔵 Doc 5. [Low] `core/src/main/java/cc/colorcat/mvi/Contracts.kt:43`、`IntentHandlers.kt:34-44, 119-128`
+  - 问题：公共 API `ReactiveContract.asContract()`、`IntentHandlerRegistry`（含 `register` / `unregister`）、`IntentHandlerScope.unregister()` 在两个 README 中都没有说明（grep `asContract` / `IntentHandlerRegistry` / `unregister` 命中 0）。
+  - 影响：只读 contract 暴露给 UI 层的推荐方式、动态增删 handler 的能力在文档中不可见，只能从源码 / KDoc 发现。
+  - 建议：在 README 的 “Key Components” 或 “Registering Intent Handlers” 中补一小节：`asContract()` 用于只读暴露，`unregister` 用于动态移除。
+  - 依据：`Contracts.kt:43`；`IntentHandlers.kt:34-44`、`:119-128`；两个 README 均无相关关键词。
+
+- 🔵 Doc 6. [Low] `README.md:48`、`README.zh-CN.md:45`
+  - 问题：安装示例写 `cc.colorcat.mvi:core:1.4.1`，而仓库 `gradle/libs.versions.toml` 的 `versionName = "1.5.1-SNAPSHOT"`（`versionCode = 16`）。
+  - 影响：读者无法判断应使用哪个版本；发布 1.5.x 后示例会指向旧版本。
+  - 建议：确认最新已发布版本后同步两个 README（或改为“最新版本见 Maven Central 徽章”）。
+  - 依据：`README.md:48`、`README.zh-CN.md:45`；`gradle/libs.versions.toml`（`versionName = "1.5.1-SNAPSHOT"`）。本次未联网核对 Maven Central 的实际发布版本。
+
+- 🔵 Doc 7. [Low] `core/src/main/java/cc/colorcat/mvi/MviViewModels.kt:8-10`
+  - 问题：文件顶部有一段悬空 KDoc（“`ViewModel.contract` factories that lazily create contracts in [viewModelScope].”），其后紧跟另一段 KDoc 与函数声明，因此没有附着到任何声明，Dokka 不会渲染。
+  - 影响：文件级总述实际缺失，生成的 API 文档中看不到这段说明。
+  - 建议：改为文件级注释（放在 `package` 之前或使用 `@file:` 说明），或并入第一个函数的 KDoc。
+  - 依据：`MviViewModels.kt:8-10` 之后是 `:12-22` 的另一段 KDoc 与 `:23` 的函数声明。
+
+- 🔵 Doc 8. [Low] `core/src/main/java/cc/colorcat/mvi/MviExtensions.kt:26-46, 53-90`
+  - 问题：(a) `debounceLeading` 的 `require(timeMillis > 0L)` 位于 `flow {}` 内部，公共 KDoc 没有说明“非正值在收集时才抛 `IllegalArgumentException`”（`MviExtensionsTest` 的两个 `expected = IllegalArgumentException` 用例依赖的正是这一行为）。(b) `doOnClick` / `doOnLongClick` / `doOnCheckedChange` 的 KDoc 没有说明它们会覆盖 View 上已有的监听器，且多个 collector 同时收集同一个 View 时，先完成的一方会把监听器置空、导致另一方静默失效。
+  - 影响：(a) 使用者在构造阶段拿不到参数错误，只能在首次收集时发现；(b) 监听器替换与互相置空的副作用只能从源码推断。
+  - 建议：(a) 把校验移到公共函数体内（立即失败）或在 KDoc 中写明“收集期校验”；(b) 在三个扩展的 KDoc 中补一句“会替换已有监听器；同一 View 只应有一个活跃 collector”。
+  - 依据：`MviExtensions.kt:31-46`（`require` 在 `flow {}` 内）；`MviExtensions.kt:55-59`、`:70-74`、`:84-88`（`setOnClickListener` + `awaitClose { setOnClickListener(null) }`）；`MviExtensionsTest.kt` 的 `debounceLeading with zero millis throws` / `with negative millis throws`。
+
+### Name
+
+- 🔵 Name 1. [Low] `core/src/test/java/cc/colorcat/mvi/internal/ScratchReviewTest.kt:43-53`
+  - 问题：测试类名为 `ScratchReviewTest`（“scratch” 暗示临时草稿），不符合 `AGENTS.md` 的 `<Subject>Test` 约定；其 KDoc 自述是“pinning down the pipeline's failure semantics”，内容是正式回归测试。
+  - 影响：命名暗示可删除，容易在后续清理中被误删；且 `normallyCompletingTransformerDoesNotLeaveZombieContract` 与 `ReactiveContractImplTest.kt:295` 的 `transformer completing while scope active invokes fatalErrorHandler` 场景重复（仅断言细节不同），增加维护成本。
+  - 建议：重命名为 `PipelineFailureSemanticsTest`，或把两个用例并入 `ReactiveContractImplTest`；删除重复用例，保留 CONCURRENT 兄弟 intent 不被取消这一条独特覆盖。
+  - 依据：`ScratchReviewTest.kt:53` 类名与 `:43-51` KDoc；`ReactiveContractImplTest.kt:295-330` 为重复场景。
+
+- 🔵 Name 2. [Low] `core/src/test/java/cc/colorcat/mvi/MviExtensionsTest.kt:15, 64`
+  - 问题：一个文件里放了两个测试类 `MviExtensionsTest` 与 `DebounceLeadingTest`，文件名只对应前者。
+  - 影响：与 `AGENTS.md` “Files named after primary class/interface” 的约定不符；`DebounceLeadingTest` 测的是 `MviExtensions.kt` 中的 `debounceLeading`，按约定应归属 `MviExtensionsTest` 或独立成文件。
+  - 建议：把 `DebounceLeadingTest` 并入 `MviExtensionsTest`，或拆成 `DebounceLeadingTest.kt`。
+  - 依据：`MviExtensionsTest.kt:15`（`class MviExtensionsTest`）与 `:64`（`class DebounceLeadingTest`）。
+
+### Style
+
+- 🔵 Style 1. [Low] `core/src/main/java/cc/colorcat/mvi/MviCollects.kt:133-142`
+  - 问题：`EventCollector.collectTyped(clazz, state, block)` 使用 `filter { clazz.isInstance(it) }.map { clazz.java.cast(it) as A }`：`clazz.java.cast(it)` 的返回类型已经是 `A`，后面的 `as A` 是冗余转换；同文件的 reified 重载已经走 `filterIsInstance`。
+  - 影响：可读性下降，且 `as A` 是无意义的运行时检查，容易让人怀疑类型安全是否成立。
+  - 建议：改为 `flow.filterIsInstance(clazz).launchWithLifecycle(...)`，或至少去掉 `as A`。
+  - 依据：`MviCollects.kt:137-142`；同文件 `:160-165` 的顶层 `collectTyped` 使用 `filterIsInstance<E>()`。
+
+- 🔵 Style 2. [Low] `core/src/test/java/cc/colorcat/mvi/MviTest.kt:9`
+  - 问题：未使用的 import `org.junit.Assert.assertNotNull`（本次对 `core/src` 全部 Kotlin 文件做正则扫描后的唯一命中）。
+  - 影响：无功能影响，但启用 ktlint / detekt 后会产生告警。
+  - 建议：删除该 import。
+  - 依据：`MviTest.kt:9`；扫描范围为 `core/src` 下全部 `.kt` 文件。
+
+- ⚪ Style 3. [Info] `core/src/main/java/cc/colorcat/mvi/IntentTransformers.kt:1, 76`
+  - 问题：文件级只声明了 `@file:OptIn(ExperimentalCoroutinesApi::class)`，但第 76 行调用 `flattenMerge(concurrency = Int.MAX_VALUE)`；同一 API 在测试中是用 `@OptIn(FlowPreview::class)` 标注的（`InternalExtensionsTest.kt` 多处）。主源码与测试对同一 API 的 opt-in 声明不一致。
+  - 影响：若 `flattenMerge` 在 kotlinx-coroutines 1.11.0 中仍带 `@FlowPreview`，主源码会产生 opt-in 警告（若该注解为 ERROR 级别则无法编译）；若已稳定，则测试中的 `@OptIn(FlowPreview::class)` 是冗余的。
+  - 建议：编译一次确认是否存在 opt-in 警告，再统一主源码与测试的 opt-in 声明（必要时在 `IntentTransformers.kt` 补 `@OptIn(FlowPreview::class)`）。
+  - 依据：`IntentTransformers.kt:1`（仅 `ExperimentalCoroutinesApi`）、`:76`（`flattenMerge`）；`InternalExtensionsTest.kt` 中使用 `flattenMerge` 的用例均带 `@OptIn(FlowPreview::class)`；本次未运行编译验证。
+
+## Positive Findings
+
+- 🟢 Positive. [Positive]
+  - 观察：管线失败语义有针对性测试，且 KDoc 与实现逐条对应——zombie contract（transformer 正常结束）、per-intent retry、`PartialChange.apply` 抛错进 fatal、scope 取消不触发 fatal、入口队列的 `Full` / RENDEZVOUS / CONFLATED / `DROP_OLDEST` / `DROP_LATEST` 语义都有用例覆盖。
+  - 价值：这些正是使用者最容易踩坑的语义，测试与注释同时钉住行为，后续重构风险低。
+  - 位置：`core/src/main/java/cc/colorcat/mvi/internal/ReactiveContractImpl.kt`、`core/src/test/java/cc/colorcat/mvi/internal/ReactiveContractImplTest.kt`
+
+- 🟢 Positive. [Positive]
+  - 观察：group 生命周期的 KDoc 质量很高：`isRecoverableCloseCause`（为什么遍历 cause 链）、`FillMonitor`（深度是近似值、可能短暂为负、只影响诊断、自定义 Logger 抛异常会传播）、`sendWithReopen`（为什么只重试一次、为什么 `onBuffered` 必须放在 send 的 try 之外）、`groupHandle`（单路由协程、满载阻塞所有 group、buffered intent 可能被丢弃）都写清了取舍与竞态。
+  - 价值：并发代码的“为什么不那样写”被记录在代码旁，避免后续误改；诊断近似性也明确标注，不会被误当作精确指标。
+  - 位置：`core/src/main/java/cc/colorcat/mvi/internal/InternalExtensions.kt:25-216`
+
+- 🟢 Positive. [Positive]
+  - 观察：诊断信息做了脱敏：`tagLabel` 只输出类型与 hash，`diagnosticName` 只输出类名，并有不含 intent 字段值的测试断言（`diagnosticName does not contain sensitive data`）。
+  - 价值：日志默认包含 intent 类名与 tag，但不会泄露业务字段，兼顾可观测性与隐私。
+  - 位置：`core/src/main/java/cc/colorcat/mvi/internal/InternalUtils.kt:29-40`、`core/src/test/java/cc/colorcat/mvi/internal/InternalExtensionsTest.kt`
+
+- 🟢 Positive. [Positive]
+  - 观察：配置校验集中在 `requireSupportedChannelConfig`，错误信息包含参数名与实际值；`ContractConfig`、`IntentQueueConfig`、`HybridStrategyConfig` 的非法组合都有测试。
+  - 价值：构造期即失败并给出可操作信息，避免把非法容量带入运行时通道。
+  - 位置：`core/src/main/java/cc/colorcat/mvi/internal/InternalUtils.kt:11-27`、`core/src/test/java/cc/colorcat/mvi/internal/ContractConfigTest.kt`、`KMviTest.kt`
+
+- 🟢 Positive. [Positive]
+  - 观察：两个 README 对关键陷阱都有明确说明：eventFlow 的 best-effort / 无 replay / 生命周期订阅时机、重试会重放失败前的副作用、`stateFlow.value` 不能用于状态相关决策、`withEvent(...).updateState(...)` 会清掉 event。
+  - 价值：这些是 MVI 使用中最常见的错误来源，文档层面提前拦截。
+  - 位置：`README.md:294-353`、`README.md:823-864`、`README.md:1018-1086`、`README.zh-CN.md` 对应章节
+
+## 后续步骤建议
+
+1. 先补 HYBRID handler 取消的测试（Test 2），确认实际行为后处理 Bug 1（修代码或修文档，二选一）。
+2. 同步中英 README：补齐监控阈值说明、双标记 intent 行为、`groupCountWarningThreshold`、JVM 单测中的 Logger 陷阱、安装版本号（Doc 1 / Doc 2 / Doc 3 / Doc 6）。
+3. 统一 `KMvi` 测试重置方式（Test 3），并按优先级补 `MviCollects`、`ViewModel.contract(...)`、`unregister` 的测试（Test 1 / Test 4 / Test 5）。
+4. 低优先级清理：`ScratchReviewTest` 重命名、模板测试类删除、冗余转换与未使用 import、opt-in 声明统一（Name 1 / Name 2 / Test 8 / Style 1-3）。
+
+Status: COMPLETE
+
+- 严重性计数：🔴 0 / 🟠 0 / 🟡 8 / 🔵 17 / ⚪ 2（共 27 条 Findings + 5 条 Positive Findings）
+- 完成日期：2026-12-13
