@@ -23,9 +23,10 @@ fun interface IntentHandler<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> {
      * Exceptions thrown while constructing the Flow bypass [RetryPolicy]; collection-time exceptions
      * may be retried. Cancellation is never retried. Escaping cancellation is fatal while the contract
      * scope is active under [HandleStrategy.CONCURRENT] and [HandleStrategy.SEQUENTIAL]. Under
-     * [HandleStrategy.HYBRID] it is treated as a recoverable group completion instead: the in-flight
-     * intent and any buffered intents of that group are dropped, a WARN is logged, and the next
-     * intent for the same tag opens a new group.
+     * [HandleStrategy.HYBRID] it is treated as a recoverable group completion instead: intents
+     * already accepted by that group (in flight or buffered) are dropped, an intent not yet accepted
+     * may be retried once on the replacement group, a WARN is logged, and the next intent for the
+     * same tag opens a new group.
      */
     fun handle(intent: I): Flow<Mvi.PartialChange<S, E>>
 }

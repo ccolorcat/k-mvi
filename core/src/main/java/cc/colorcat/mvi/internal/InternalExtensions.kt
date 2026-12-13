@@ -106,8 +106,10 @@ private class FillMonitor(private val tag: Any, private val capacity: Int) {
  * and non-positive capacities install no monitor, so [onBuffered], [onFull], and
  * [onConsumed] are no-ops.
  *
- * The channel is valid only while its consumer flow is active. The owner must close it when that
- * flow completes; intents already buffered but not consumed at that point may be discarded.
+ * The channel is valid only while its consumer flow is active. When that flow completes the owner
+ * must terminate it: [close] for graceful shutdown, or [cancel] when the handler flow has already
+ * completed and a send suspended on this channel must be aborted. Intents buffered but not consumed
+ * may be discarded either way.
  */
 internal class GroupChannel<I>(tag: Any, capacity: Int) {
     val channel = Channel<I>(capacity)
@@ -127,7 +129,15 @@ internal class GroupChannel<I>(tag: Any, capacity: Int) {
 
     fun onConsumed() = fillMonitor?.onConsumed()
 
+    /**
+     * Closes the channel without aborting sends that already suspended on it.
+     */
     fun close(cause: Throwable?) = channel.close(cause)
+
+    /**
+     * Cancels the channel and aborts sends that already suspended on it.
+     */
+    fun cancel(cause: CancellationException?) = channel.cancel(cause)
 }
 
 private fun Int.percentageCeiling(percent: Int): Int =
@@ -138,7 +148,9 @@ private fun Int.percentageFloor(percent: Int): Int =
 
 /**
  * Sends [intent] to a group, reopening it once when the original channel closed recoverably
- * (normal close or cancellation without a cause).
+ * (normal completion or cancellation without a cause). A send already suspended on the old channel
+ * is aborted by cancellation, so this path also covers a group that completes while routing is
+ * blocked on send.
  *
  * Non-recoverable close causes are propagated. When the replacement channel also closes
  * recoverably before accepting the intent, the send fails with an [IllegalStateException] carrying
@@ -206,13 +218,14 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
  * groupHandle fails.
  *
  * The handler must keep collecting its receiver flow for the lifetime of the group. When the handler
- * flow completes, the group channel is closed; intents already buffered but not consumed may be
- * discarded.
+ * flow completes, the group channel is closed or cancelled (so a suspended send is aborted and
+ * routing can continue); intents already buffered but not consumed may be discarded.
  *
  * A handler flow that ends with a cancellation exception while routing is still active is treated as
- * a recoverable group completion: the in-flight intent and any buffered intents of that group are
- * dropped without retry, the drop is logged at WARN, and the next intent for the same tag opens a new
- * group. Cancellation caused by routing or parent-scope shutdown is logged at DEBUG only.
+ * a recoverable group completion: intents already accepted by that group (in flight or buffered) are
+ * dropped without retry, an intent still waiting to be accepted may be retried once on the
+ * replacement group, and the cancellation is logged at WARN. Cancellation caused by routing or
+ * parent-scope shutdown is logged at DEBUG only. The next intent for the same tag opens a new group.
  *
  * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
  * routing coroutine, so a full group channel blocks routing for every group. The caller must
@@ -264,9 +277,20 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
             .handler(tag)
             .onCompletion { closeCause ->
                 // The group can no longer accept intents once its handler Flow completes.
-                // Close before removal so a later lookup cannot observe an open, consumerless
-                // channel. An already in-flight send may still race with group completion.
-                group.close(closeCause)
+                // Close or cancel before removal so a later lookup cannot observe an open,
+                // consumerless channel. An already in-flight send may still race with completion.
+                when {
+                    // close() does not abort a send that already suspended; cancel() does.
+                    // The handler flow has completed here, so the channel has no consumer left.
+                    closeCause == null || closeCause.isRecoverableCloseCause() ->
+                        group.cancel(closeCause as? CancellationException)
+
+                    // A cancellation that wraps a real failure must still wake suspended senders.
+                    closeCause is CancellationException -> group.cancel(closeCause)
+
+                    // Non-cancellation failures cancel the routing coroutine, which aborts the send.
+                    else -> group.close(closeCause)
+                }
                 // Remove only this exact registration so a concurrently opened replacement
                 // for the same tag is never removed.
                 if (activeGroups.remove(tag, group)) {
@@ -276,14 +300,16 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
                         }
 
                         closeCause.isRecoverableCloseCause() -> if (routingJob?.isActive == true) {
-                            // The handler was cancelled while routing still runs: this silently drops
-                            // the in-flight intent and any intents buffered in this group.
+                            // The handler was cancelled while routing still runs: intents accepted
+                            // by this group are dropped; a send still waiting for acceptance may be
+                            // retried by sendWithReopen on the replacement group.
                             logger.w(TAG, closeCause) {
                                 "HYBRID group ${tag.tagLabel} was cancelled and removed: " +
-                                    "cause=${closeCause.diagnosticName}. Its in-flight intent and any " +
-                                    "buffered intents are dropped without retry; the next intent for " +
-                                    "this tag opens a new group. Convert expected timeouts inside the " +
-                                    "handler, for example with withTimeoutOrNull."
+                                    "cause=${closeCause.diagnosticName}. Intents already accepted by " +
+                                    "this group (in flight or buffered) are dropped without retry; an " +
+                                    "intent still waiting to be accepted may be retried once on the " +
+                                    "replacement group. Convert expected timeouts inside the handler, " +
+                                    "for example with withTimeoutOrNull."
                             }
                         } else {
                             logger.d(TAG) {

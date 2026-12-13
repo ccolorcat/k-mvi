@@ -1018,6 +1018,7 @@ class InternalExtensionsTest {
         val warnings = logs.messages(Logger.WARN)
         assertEquals(1, warnings.size)
         assertTrue(warnings.single().contains("dropped without retry"))
+        assertTrue(warnings.single().contains("may be retried once"))
         assertTrue(logs.entries.none { it.priority == Logger.ERROR })
     }
 

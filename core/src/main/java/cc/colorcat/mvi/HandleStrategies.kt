@@ -30,9 +30,10 @@ enum class HandleStrategy {
      * routing for every group.
      *
      * If a handler Flow ends with a cancellation exception while routing is still active, the group
-     * is closed and removed: its in-flight intent and any buffered intents are dropped without retry
-     * (logged at WARN), and the next intent for the same tag opens a new group. Non-cancellation
-     * failures still fail the contract.
+     * is closed and removed and the cancellation is logged at WARN. Intents already accepted by that
+     * group (in flight or buffered) are dropped without retry; an intent still waiting to be
+     * accepted may be retried once on the replacement group. The next intent for the same tag opens
+     * a new group. Non-cancellation failures still fail the contract.
      */
     HYBRID
 }

@@ -1270,8 +1270,8 @@ class ReactiveContractImplTest {
     // --- HYBRID handler cancellation ---
     //
     // Pins the current semantics: in HYBRID, a handler Flow that ends with a pure cancellation
-    // exception is treated as a recoverable group completion. The intent is dropped without a
-    // retry, no fatal error is raised, the drop is logged at WARN, and the next intent for
+    // exception is treated as a recoverable group completion. The accepted intent is dropped without
+    // a retry, no fatal error is raised, the drop is logged at WARN, and the next intent for
     // the same tag opens a fresh group. CONCURRENT / SEQUENTIAL treat the same exception as fatal.
 
     @Test

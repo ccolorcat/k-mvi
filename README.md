@@ -410,10 +410,11 @@ Combines both approaches:
   in parallel. Prefer stable, low-cardinality business buckets; do not use raw IDs or queries unless
   per-value ordering is required.
 - If a handler Flow ends with a cancellation exception while routing is still active (for example a
-  `withTimeout` inside the handler), the group is closed and removed: its in-flight intent and any
-  buffered intents are dropped without retry, the drop is logged at `WARN`, and the next intent for
-  the same tag opens a new group. Cancellation caused by contract shutdown is only logged at `DEBUG`.
-  Convert expected timeouts inside the handler, for example with `withTimeoutOrNull`.
+  `withTimeout` inside the handler), the group is closed and removed at `WARN`. Intents already
+  accepted by that group (in flight or buffered) are dropped without retry; an intent still waiting
+  to be accepted may be retried once on the replacement group. The next intent for the same tag opens
+  a new group. Cancellation caused by contract shutdown is only logged at `DEBUG`. Convert expected
+  timeouts inside the handler, for example with `withTimeoutOrNull`.
 
 All groups share one routing coroutine. If one group fills its channel, later intents for every group
 wait until that group has capacity. Throttle high-frequency sources and prevent duplicate submissions
@@ -1242,8 +1243,9 @@ the original exception.
 A `CancellationException` escaping a handler Flow while the contract scope is still active bypasses
 `retryPolicy` and follows this fatal path under `CONCURRENT` and `SEQUENTIAL`; normal contract-scope
 cancellation does not. Under `HYBRID` the same exception is treated as a recoverable group completion
-instead: the in-flight intent and any buffered intents of that group are dropped without retry, the
-drop is logged at `WARN`, and the next intent for the same tag opens a new group. Convert an expected
+instead: intents already accepted by that group (in flight or buffered) are dropped without retry, an
+intent still waiting to be accepted may be retried once on the replacement group, the cancellation is
+logged at `WARN`, and the next intent for the same tag opens a new group. Convert an expected
 per-intent timeout inside the handler, for example with `withTimeoutOrNull`, without broadly
 swallowing parent-scope cancellation.
 

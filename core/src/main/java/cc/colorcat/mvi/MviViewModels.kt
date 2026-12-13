@@ -11,9 +11,9 @@ import cc.colorcat.mvi.internal.StrategyReactiveContract
  * The contract is created on first access and uses [viewModelScope]. No [RetryPolicy] is attached;
  * the transformer owns its retry behavior.
  *
- * Threading: the returned [Lazy] is not thread-safe. Call this on the main thread, especially the
- * first call, which creates the contract and starts its pipeline; a concurrent first access from
- * several threads may create more than one contract.
+ * Threading: the returned [Lazy] is not thread-safe. Access its value on the main thread: the first
+ * access creates the contract and starts the pipeline, and a concurrent first access from several
+ * threads may create more than one contract.
  *
  * @param initState Initial state.
  * @param contractConfig Queue and buffer configuration.
@@ -42,9 +42,9 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
  *
  * The contract is created on first access and uses [viewModelScope].
  *
- * Threading: the returned [Lazy] is not thread-safe. Call this on the main thread, especially the
- * first call, which creates the contract, runs [setup] and starts the pipeline; a concurrent first
- * access from several threads may create more than one contract.
+ * Threading: the returned [Lazy] is not thread-safe. Access its value on the main thread: the first
+ * access creates the contract, runs [setup] and starts the pipeline, and a concurrent first access
+ * from several threads may create more than one contract.
  *
  * @param initState Initial state.
  * @param contractConfig Queue and buffer configuration.
