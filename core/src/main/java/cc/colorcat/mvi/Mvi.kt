@@ -10,7 +10,8 @@ object Mvi {
      * Base marker for actions entering a contract.
      *
      * [Concurrent] and [Sequential] are mutually exclusive. Intents with neither marker use
-     * HYBRID fallback grouping.
+     * HYBRID fallback grouping. An intent that implements both markers is a conflict: it falls back
+     * to HYBRID group selection and logs a warning once per intent class.
      */
     interface Intent {
         /**

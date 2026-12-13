@@ -1,27 +1,23 @@
 package cc.colorcat.mvi.internal
 
-import cc.colorcat.mvi.DispatchResult
+import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.FatalErrorHandler
 import cc.colorcat.mvi.GroupTagSelector
 import cc.colorcat.mvi.HandleStrategy
 import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.IntentHandler
-import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.IntentQueueConfig
-import cc.colorcat.mvi.IntentTransformer
 import cc.colorcat.mvi.KMvi
 import cc.colorcat.mvi.Logger
 import cc.colorcat.mvi.Mvi
 import cc.colorcat.mvi.TestLogger
 import cc.colorcat.mvi.strategyTransformer
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
@@ -40,17 +36,15 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * Behavioral tests pinning down the pipeline's failure semantics so regressions stay visible.
  *
- * 1. [normallyCompletingTransformerDoesNotLeaveZombieContract] — a transformer that completes
- *    while the contract scope is still active is converted into a fatal [IllegalStateException]
- *    and the intent queue is closed, so [dispatch] returns [DispatchResult.Unavailable] instead
- *    of silently reporting `Submitted` forever (the "zombie contract" symptom).
+ * [retriableHandlerFailureDoesNotCancelInFlightSiblings] — retry is scoped to a single intent:
+ * a retriable failure is retried inside that intent's own flow and never propagates to the
+ * strategy's `flatMapMerge`, so a concurrent in-flight sibling keeps running and the failed
+ * intent recovers on its own retry (no whole-pipeline restart, no silent loss of siblings).
  *
- * 2. [retriableHandlerFailureDoesNotCancelInFlightSiblings] — retry is scoped to a single intent:
- *    a retriable failure is retried inside that intent's own flow and never propagates to the
- *    strategy's `flatMapMerge`, so a concurrent in-flight sibling keeps running and the failed
- *    intent recovers on its own retry (no whole-pipeline restart, no silent loss of siblings).
+ * The "transformer completes while the contract scope is still active" case is covered by
+ * `ReactiveContractImplTest.transformer completing while scope active invokes fatalErrorHandler`.
  */
-class ScratchReviewTest {
+class PipelineFailureSemanticsTest {
 
     @Rule
     @JvmField
@@ -70,38 +64,7 @@ class ScratchReviewTest {
 
     @After
     fun tearDown() {
-        KMvi.configure { KMvi.Configuration() }
-    }
-
-    // A normally-completing transformer must not leave a zombie contract.
-    @Test
-    fun normallyCompletingTransformerDoesNotLeaveZombieContract() = runBlocking {
-        val fatal = CompletableDeferred<Throwable>()
-        // SupervisorJob + swallowing handler keeps the scope alive after the sharing coroutine
-        // rethrows, mirroring a real viewModelScope that survives the failure.
-        val scope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
-        val contract = CoreReactiveContract<I, S, E>(
-            scope = scope,
-            initState = S(),
-            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
-            errorHandler = FatalErrorHandler { error ->
-                fatal.complete(error)
-                throw error
-            },
-            transformer = IntentTransformer { emptyFlow() },
-        )
-
-        try {
-            val error = withTimeout(1_000) { fatal.await() }
-            assertTrue(error is IllegalStateException)
-            assertTrue(error.message.orEmpty().contains("IntentTransformer completed"))
-            // Scope is still active, yet the queue is closed: dispatch is rejected deterministically
-            // instead of silently reporting Submitted (the zombie symptom).
-            assertTrue(scope.isActive)
-            assertEquals(DispatchResult.Unavailable, contract.dispatch(I.A))
-        } finally {
-            scope.cancel()
-        }
+        KMvi.configure { KMvi.Configuration(logger = Logger { _, _, _, _ -> }) }
     }
 
     // Retry is per-intent: a retriable failure in one handler must not tear down the CONCURRENT

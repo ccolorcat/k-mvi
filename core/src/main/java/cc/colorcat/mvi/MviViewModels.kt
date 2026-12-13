@@ -6,14 +6,14 @@ import cc.colorcat.mvi.internal.CoreReactiveContract
 import cc.colorcat.mvi.internal.StrategyReactiveContract
 
 /**
- * `ViewModel.contract` factories that lazily create contracts in [viewModelScope].
- */
-
-/**
  * Low-level contract factory with a custom [IntentTransformer].
  *
  * The contract is created on first access and uses [viewModelScope]. No [RetryPolicy] is attached;
  * the transformer owns its retry behavior.
+ *
+ * Threading: the returned [Lazy] is not thread-safe. Call this on the main thread, especially the
+ * first call, which creates the contract and starts its pipeline; a concurrent first access from
+ * several threads may create more than one contract.
  *
  * @param initState Initial state.
  * @param contractConfig Queue and buffer configuration.
@@ -41,6 +41,10 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
  * High-level contract factory with intent handler setup.
  *
  * The contract is created on first access and uses [viewModelScope].
+ *
+ * Threading: the returned [Lazy] is not thread-safe. Call this on the main thread, especially the
+ * first call, which creates the contract, runs [setup] and starts the pipeline; a concurrent first
+ * access from several threads may create more than one contract.
  *
  * @param initState Initial state.
  * @param contractConfig Queue and buffer configuration.
@@ -80,6 +84,10 @@ fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> ViewModel.contract(
 
 /**
  * Non-thread-safe lazy holder intended for single-threaded ViewModel access.
+ *
+ * The first access creates the contract and starts its pipeline, so it must happen on the main
+ * thread. Later accesses are expected from the main thread as well; `dispatch` itself is safe to
+ * call from any thread once the contract exists.
  */
 internal class ReactiveContractLazy<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event>(
     create: () -> ReactiveContract<I, S, E>,

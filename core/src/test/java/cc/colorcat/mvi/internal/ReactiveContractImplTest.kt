@@ -83,17 +83,14 @@ class ReactiveContractImplTest {
 
     @Before
     fun setUp() {
+        // Full reset: KMvi is a process-wide singleton, so a partial `copy(...)` would leak state
+        // from earlier tests (and earlier classes) into this one.
         KMvi.configure {
-            copy(
+            KMvi.Configuration(
                 contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 logger = Logger { _, _, _, _ -> },
             )
         }
-    }
-
-    @After
-    fun tearDown() {
-        KMvi.configure { this }
     }
 
     private lateinit var testScope: CoroutineScope
@@ -1267,6 +1264,72 @@ class ReactiveContractImplTest {
         assertEquals(42, state.count)
         assertEquals(3, ioAttempts.get()) // 2 transient failures + 1 success
         assertEquals(1, emissions.get()) // emitted exactly once despite retries
+        assertFalse(fatal.isCompleted)
+    }
+
+    // --- HYBRID handler cancellation ---
+    //
+    // Pins the current semantics: in HYBRID, a handler Flow that ends with a pure cancellation
+    // exception is treated as a recoverable group completion. The intent is dropped without a
+    // retry, no fatal error is raised, the drop is only logged at DEBUG, and the next intent for
+    // the same tag opens a fresh group. CONCURRENT / SEQUENTIAL treat the same exception as fatal.
+
+    @Test
+    fun `HYBRID handler cancellation is recoverable, drops the intent and reopens the group`() = runBlocking {
+        val fatal = CompletableDeferred<Throwable>()
+        val groupClosed = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger(0)
+        val retryCalls = AtomicInteger(0)
+        KMvi.configure {
+            copy(
+                logger = Logger { priority, _, _, message ->
+                    if (priority == Logger.DEBUG && message().contains("Group flow aborted and was removed")) {
+                        groupClosed.complete(Unit)
+                    }
+                },
+            )
+        }
+
+        val contract = CoreReactiveContract(
+            scope = testScope,
+            initState = TestState(),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
+            errorHandler = recordingFatalHandler(fatal),
+            transformer = strategyTransformer(
+                handleStrategy = HandleStrategy.HYBRID,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                // A constant tag keeps both intents in the same fallback group.
+                groupTagSelector = GroupTagSelector { "same-tag" },
+                retryPolicy = { _, _, _ ->
+                    retryCalls.incrementAndGet()
+                    true
+                },
+                handler = IntentHandler<TestIntent, TestState, TestEvent> { intent ->
+                    flow {
+                        attempts.incrementAndGet()
+                        if (intent == TestIntent.Increment) {
+                            withTimeout(1) { awaitCancellation() }
+                        }
+                        emit(Mvi.PartialChange<TestState, TestEvent> { it.updateState { copy(count = count + 1) } })
+                    }
+                },
+            ),
+        )
+
+        assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.Increment))
+        // The log is emitted after the group channel is closed and unregistered.
+        withTimeout(5_000) { groupClosed.await() }
+
+        assertEquals("the cancelled intent must not be retried", 1, attempts.get())
+        assertEquals("cancellation must not reach RetryPolicy", 0, retryCalls.get())
+        assertFalse("cancellation must not be fatal in HYBRID", fatal.isCompleted)
+        assertEquals(TestState(), contract.stateFlow.value)
+
+        // The same tag reopens a fresh group and the next intent is processed normally.
+        assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.Decrement))
+        val state = withTimeout(5_000) { contract.stateFlow.first { it.count == 1 } }
+        assertEquals(1, state.count)
+        assertEquals(2, attempts.get())
         assertFalse(fatal.isCompleted)
     }
 }

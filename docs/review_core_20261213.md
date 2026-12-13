@@ -340,3 +340,55 @@ Status: COMPLETE
 
 - 复审2 后计数：复审一轮 27 条（成立/基本成立 23、部分成立 3、不成立 1）；复审2 同意 24 条、部分同意并修正 3 条（Doc 6 证据表述、Test 6 精确化、Style 1 待编译验证）、无推翻。
 - 复审2 日期：2026-12-13
+## 处理结论与已落地修改（2026-12-13）
+
+### 决策（已确认）
+
+- **Design 1**：代码保持不变（仍为 `LazyThreadSafetyMode.NONE`），只在注释中说明「通常应在主线程调用，尤其是首次调用时」；多线程安全性结合使用场景判断，不做过度防御。已在两个公共 `contract(...)` 工厂与 `ReactiveContractLazy` 的 KDoc 中补充线程说明。
+- **Design 2**：保持现状，不为 `dispatchWithLifecycle` 增加返回参数；需要处理结果时应在 ViewModel 中进行（参见 `app/src/main/java/cc/colorcat/mvi/sample/count/CounterFragment.kt`）。
+- **Bug 1**：暂不修改，待进一步讨论。已按 Test 2 的结论补一条回归测试锁定当前语义（HYBRID 下取消 = 可恢复、丢弃该 Intent、不重试、不 fatal、仅 DEBUG 日志、同 tag 下一个 Intent 重新打开 group），后续无论选择修代码还是修文档，都有明确基线。
+- **Design 4**：`beforeSend` 仅测试调用，已从生产代码移除（签名、KDoc、调用点）。唯一依赖它的测试改写为「首个 group 的 handler 立即完成 + `Channel.RENDEZVOUS`」的确定性场景：RENDEZVOUS 让无人消费的 group 无法静默吞掉 Intent，router 必然观察到关闭并重新打开一次；仍然验证「重新打开一次且只投递一次」。
+
+### 已落地修改
+
+主源码（`core/src/main`）：
+
+- `MviViewModels.kt`：两个公共工厂与 `ReactiveContractLazy` 的 KDoc 补充主线程/首次调用说明（Design 1）；删除悬空 KDoc 并并入第一个工厂的 KDoc（Doc 7）。
+- `HandleStrategies.kt`：`HybridStrategyConfig` 改为 `data class`，显式保留 `toString()` 覆写（Design 3）。
+- `internal/InternalExtensions.kt`：`groupHandle` 移除 `beforeSend` 参数、KDoc 与调用点（Design 4）。
+- `MviCollects.kt`：`collectTyped(clazz, ...)` 去掉 `clazz.java.cast(it)`（`java.lang.Class` 使用 + 平台类型），改为 `filter { clazz.isInstance(it) }` + `map { it as A }`，并在函数级加 `@Suppress("UNCHECKED_CAST")`（Style 1；按反馈消除该处警告）。
+- `MviExtensions.kt`：`debounceLeading` 的 `timeMillis` 校验移到内部重载的 `flow {}` 之前（立即失败），公共重载恢复为单行委托；KDoc 补充 `@throws` 说明；`doOnClick` / `doOnLongClick` / `doOnCheckedChange` 的 KDoc 补充「会覆盖已有监听器、同一 View 只应有一个活跃 collector」（Doc 8）。
+- `Mvi.kt`：`Mvi.Intent` KDoc 补充双标记冲突行为（回退分组 + 每个类型只告警一次）（Doc 3）。
+
+测试（`core/src/test`）：
+
+- `ReactiveContractImplTest` / `IntentTransformersTest` / `IntentHandlersTest`：`@Before` 改为 `KMvi.Configuration(...)` 完整重置，删除无效的 `KMvi.configure { this }`（Test 3）。
+- `ReactiveContractImplTest`：新增 `HYBRID handler cancellation is recoverable, drops the intent and reopens the group`（Test 2）。
+- `IntentHandlersTest`：新增两条 `unregister` 用例（移除后回退 default、移除未知类型为 no-op、reified 与 Class 重载等价）（Test 4）。
+- 新增 `MviViewModelsTest`：覆盖公共 `ViewModel.contract(...)` 的懒创建、`setup` 只执行一次（Test 5）。
+- `InternalExtensionsTest`：重写依赖 `beforeSend` 的用例；`@OptIn(FlowPreview::class)` 全部改为 `@OptIn(ExperimentalCoroutinesApi::class)`（Design 4 / Style 3）。
+- `ScratchReviewTest` → `PipelineFailureSemanticsTest`，删除与 `ReactiveContractImplTest` 重复的 zombie contract 用例，保留 CONCURRENT 兄弟 intent 不被取消的独特覆盖（Name 1）。
+- `DebounceLeadingTest` 拆分为独立文件（Name 2）；`MviTest` 删除未使用 import（Style 2）；`ContractConfigTest` 补 `TestLogger` 规则，删除 `ExampleUnitTest` / `ExampleInstrumentedTest` 模板桩（Test 8）。
+
+文档：
+
+- `README.md` / `README.zh-CN.md`：Logger 参数名统一为 `cause`（Doc 4）；测试示例改用 no-op logger 并说明原因（Doc 1）；Intent 章节补双标记冲突、`HybridStrategyConfig` 补 `groupCountWarningThreshold`（Doc 3）；补 `asContract()` 与 `unregister` / `IntentHandlerRegistry` 说明（Doc 5）；安装章节补「最新已发布版本见 Maven Central 徽章」（Doc 6）。
+- `README.zh-CN.md`：补齐 HybridStrategyConfig 的监控阈值/未监控类型/处理顺序，以及 RetryPolicy 的 `flowOf(...)` / `asSingleFlow()` 立即求值反例（Doc 2）。
+- `AGENTS.md`：`:core:test --tests` 改为 `:core:testDebugUnitTest --tests`（复审一轮附带发现）；instrumented 测试覆盖行改为 None。
+
+### 暂缓（需额外条件）
+
+- **Design 5**（`explicitApi()`）：需先确认 AGP 9 内置 Kotlin 是否暴露该 DSL，且一次性补齐显式可见性/返回类型的改动量较大，建议单独提交。
+- **Test 1**（`MviCollects` 覆盖）：需要新增 `androidx.lifecycle:lifecycle-runtime-testing` 依赖，并先验证 `repeatOnLifecycle` 在纯 JVM 单测中的可行性。
+- **Test 7**（View 扩展覆盖）：需要 Robolectric 或 instrumented test。
+- **Style 1 的备选方案**（改用 `filterIsInstance(clazz)`）：与复审一轮存在分歧，需一次编译确认；当前采用确定安全的「仅删除 `as A`」。
+- `core/build.gradle.kts` 的 `testInstrumentationRunner` 与 `androidTestImplementation` 依赖在删除模板桩后已无对应源码，可保留（无副作用）或后续清理。
+
+### 验证状态
+
+- 本轮修改**均未编译、未运行测试**（按只读审查约定未执行构建）。建议运行 `./gradlew :core:testDebugUnitTest` 验证；风险最高的是新增/改写的三条用例：`InternalExtensionsTest` 的 RENDEZVOUS 重新打开场景、`ReactiveContractImplTest` 的 HYBRID 取消用例、`MviViewModelsTest` 的 ViewModel 集成用例。
+
+Status: COMPLETE
+
+- 处理后状态：Design 1 仅补注释、Design 2 保持现状、Bug 1 暂缓（已加回归测试）、Design 4 移除 `beforeSend`；其余按两轮复审结论落地，Design 5 / Test 1 / Test 7 暂缓。
+- 处理日期：2026-12-13

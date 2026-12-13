@@ -2,13 +2,19 @@ package cc.colorcat.mvi.internal
 
 import cc.colorcat.mvi.ContractConfig
 import cc.colorcat.mvi.IntentQueueConfig
+import cc.colorcat.mvi.TestLogger
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestRule
 
 class ContractConfigTest {
+
+    @Rule @JvmField val testLog: TestRule = TestLogger()
+
     @Test
     fun `defaults use expected queue and buffer capacities`() {
         val config = ContractConfig()

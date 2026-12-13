@@ -46,6 +46,8 @@ dependencies {
 }
 ```
 
+> 最新已发布版本请看顶部的 Maven Central 徽章；仓库当前开发版本为 `1.5.1-SNAPSHOT`。
+
 ## 快速开始
 
 ### 1. 定义 MVI Contract
@@ -230,6 +232,7 @@ Intent ──handler──▶ PartialChange ──apply(old)──▶ Snapshot(S
 - `Mvi.Intent.Concurrent`：进入同一个并发组，按 `flatMapMerge` 默认上限（16）并发处理——用于独立操作（刷新、上报埋点）。
 - `Mvi.Intent.Sequential`：按顺序逐个处理——用于依赖顺序的操作（计数器自增、提交表单）。
 - 无标记：回退到**分组**调度——同组内顺序、不同组间并行（例如将数据库写入操作归为一组）。
+- 同时实现两个标记：属于冲突——该 Intent 回退到 `GroupTagSelector` 分组，并按 Intent 类型只告警一次。
 
 以[快速开始](#快速开始)中的计数器为例，并假设它还能从服务器 `Refresh` 当前值。这一个 contract 即可演示全部三种模式：
 
@@ -326,6 +329,9 @@ flow {
 扩展 `Contract`，增加了派发 Intent 的能力：
 
 - `dispatch(intent: I)`：发送一个 Intent 进行处理
+
+需要向 UI 暴露只读视图时，使用 `asContract()` 把 `ReactiveContract` 转成只读 `Contract`（只有
+state 与 event，没有 `dispatch`）。
 
 ### Intent 处理策略
 
@@ -589,6 +595,10 @@ Handler 可以返回：
 
 - 单个 `PartialChange`
 - `Flow<PartialChange>`（用于多次更新）
+
+查找按精确运行时类型进行：为父类型注册的 handler 不会捕获子类。`unregister<T>()` /
+`unregister(SomeIntent::class.java)` 可以移除已注册的 handler；需要在 `contract { ... }` 块之外
+注册 handler 时，使用 DSL 背后的 `IntentHandlerRegistry` 接口。
 
 #### 带 defaultHandler 的 HYBRID 策略
 
@@ -950,6 +960,27 @@ ContractConfig(
 - `PartialChange.apply` 抛出的异常位于 reducer 阶段，不会被重试。
 - 即使策略看到了异常，也只有返回 `true` 时才会重试。
 
+`flow {}` 和 `flowOf(...)` 都是冷 Flow，但 `flowOf` 不会推迟其参数的求值：
+
+```kotlin
+// 支持：createChange 在 Flow 被收集时执行。
+fun handle(intent: LoadIntent): Flow<MyPartialChange> = flow {
+    emit(createChange(intent)) // IOException 可以被 RetryPolicy 观察到
+}
+
+// 不支持：createChange 在 handle() 创建 Flow 时就立即执行。
+fun handle(intent: LoadIntent): Flow<MyPartialChange> =
+    flowOf(createChange(intent)) // IOException 绕过 RetryPolicy
+
+// 同样不支持：receiver 在调用 asSingleFlow() 之前就已创建。
+fun handle(intent: LoadIntent): Flow<MyPartialChange> =
+    createChange(intent).asSingleFlow()
+```
+
+当 change 已经存在且构造不会失败时，`flowOf(existingChange)` 与 `existingChange.asSingleFlow()`
+没有问题——它们只是没有可供策略重试的收集期工作。`PartialChange` reducer 内部的代码属于更下游
+的阶段。
+
 默认策略是**不自动重试**：
 
 ```kotlin
@@ -964,7 +995,16 @@ HYBRID 策略的配置：
 
 - `groupChannelCapacity`：分组 Intent 通道的缓冲区大小（默认：`Channel.BUFFERED` = 64）。
   允许值：`Channel.BUFFERED`、`Channel.CONFLATED`、`Channel.RENDEZVOUS` 以及任何正数 `Int`（包括 `Channel.UNLIMITED`）。
+- 容量按分组计算。有界分组在积压达到 80% 时告警，降到 50% 后重新武装；通道写满并阻塞共享
+  router 时会再次告警。这些阈值是内部常量。
+- `Channel.RENDEZVOUS`、`Channel.CONFLATED`、`Channel.UNLIMITED` 不做填充监控，因为它们没有
+  有意义的百分比填充水位。
 - `Channel.CONFLATED` 对每个分组采用 latest-wins：同组较旧的待处理 Intent 可能在执行前被替换，因此入口队列返回 `Submitted` 不保证 handler 一定执行。
+- 处理告警的顺序：先节流生产者、检查分组 tag、缩短 handler，再考虑加大容量。分组写满最终可能
+  连带填满 contract 入口队列，使 `dispatch()` 返回 `Full`。
+- `groupCountWarningThreshold`：活跃分组数量达到该值时触发第一次告警（默认 `256`），之后每次
+  告警阈值翻倍；`Int.MAX_VALUE` 表示关闭该告警。分组在其 handler Flow 活跃期间一直保持注册，
+  高基数 tag 会让通道长期存活——除非确实需要按值保序，否则应使用分桶 tag。
 
 #### GroupTagSelector
 
@@ -990,7 +1030,7 @@ Reducer 代码应保持纯粹、轻量、非抛异常。可恢复的业务错误
 
 #### Logger
 
-`Logger` 是一个 `fun interface`，包含单一的 `log(priority, tag, error, message)` 方法。
+`Logger` 是一个 `fun interface`，包含单一的 `log(priority, tag, cause, message)` 方法。
 使用工厂方法 `Logger(threshold: Int)` 创建默认的基于 Android Log 的实例，它会过滤掉低于指定优先级的消息（默认：`Logger.WARN`）：
 
 ```kotlin
@@ -1001,10 +1041,10 @@ Logger()
 Logger(Logger.DEBUG)
 
 // 完全自定义后端（例如 Timber）
-val customLogger = Logger { priority, tag, error, message ->
+val customLogger = Logger { priority, tag, cause, message ->
     val msg = buildString {
         append(message())
-        if (error != null) append("\n${error.stackTraceToString()}")
+        if (cause != null) append("\n${cause.stackTraceToString()}")
     }
     when (priority) {
         Logger.DEBUG, Logger.INFO -> Timber.tag(tag).d(msg)
@@ -1088,7 +1128,9 @@ class MyViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
-        KMvi.configure { KMvi.Configuration() }
+        // 默认 Logger 写 android.util.Log，而 JVM 单测中它没有被 mock：任何 WARN/ERROR 日志
+        // （例如未处理的 intent）都会抛 "Method ... not mocked"。
+        KMvi.configure { KMvi.Configuration(logger = Logger { _, _, _, _ -> }) }
     }
 
     @After
@@ -1141,10 +1183,10 @@ KMvi.configure {
 }
 
 // 方案 2：完全自定义后端（例如 Timber + Crashlytics）
-val customLogger = Logger { priority, tag, error, message ->
+val customLogger = Logger { priority, tag, cause, message ->
     val msg = buildString {
         append(message())
-        if (error != null) append("\n${error.stackTraceToString()}")
+        if (cause != null) append("\n${cause.stackTraceToString()}")
     }
     when (priority) {
         Logger.DEBUG, Logger.INFO -> Timber.tag(tag).d(msg)

@@ -25,7 +25,7 @@ All from repo root with Gradle wrapper.
 
 # Core JVM unit tests (primary suite)
 ./gradlew :core:test
-./gradlew :core:test --tests "cc.colorcat.mvi.internal.ReactiveContractImplTest"
+./gradlew :core:testDebugUnitTest --tests "cc.colorcat.mvi.internal.ReactiveContractImplTest"
 
 # App unit tests (stub only)
 ./gradlew :app:testDebugUnitTest
@@ -218,5 +218,5 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 | `CoreReactiveContract` / `StrategyReactiveContract` | Well-covered |
 | `groupHandle`, `InternalExtensions` | Covered |
 | `app/src/test` | Stub only |
-| Instrumented tests | Template stubs |
+| Instrumented tests | None (no `core/src/androidTest` sources) |
 | UI / Fragment / Navigation | None |

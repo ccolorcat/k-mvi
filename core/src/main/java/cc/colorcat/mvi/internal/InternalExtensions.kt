@@ -211,13 +211,10 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
  * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
  * routing coroutine, so a full group channel blocks routing for every group. The caller must
  * flatten the outer Flow with high concurrency, for example `flattenMerge(Int.MAX_VALUE)`.
- *
- * @param beforeSend Internal test hook invoked after resolving a group and before sending.
  */
 internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
     config: HybridStrategyConfig,
     tagSelector: (I) -> Any,
-    beforeSend: (GroupChannel<I>) -> Unit = {},
     handler: Flow<I>.(tag: Any) -> Flow<R>,
 ): Flow<Flow<R>> = flow {
     // Both the routing coroutine and completed group flows mutate this map.
@@ -298,7 +295,6 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
                 existingGroup
             }
 
-            beforeSend(group)
             group.sendWithReopen(
                 intent = intent,
                 tag = tag,

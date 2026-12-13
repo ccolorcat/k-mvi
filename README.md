@@ -49,6 +49,9 @@ dependencies {
 }
 ```
 
+> Check the Maven Central badge at the top for the latest published version; the repository itself
+> currently develops `1.5.1-SNAPSHOT`.
+
 ## Quick Start
 
 ### 1. Define Your MVI Contract
@@ -244,6 +247,8 @@ strategy, marker sub-interfaces decide how an intent is scheduled relative to ot
   actions (incrementing a counter, submitting a form).
 - Neither marker: falls back to **group** scheduling — sequential within the same
   `GroupTagSelector` tag, parallel across different tags (e.g. group all DB writes together).
+- Both markers at once: a conflict — the intent falls back to `GroupTagSelector` grouping and logs a
+  warning once per intent class.
 
 Take the counter from [Quick Start](#quick-start), and suppose it can also `Refresh` its value from a
 server. That one contract exercises all three modes:
@@ -363,6 +368,9 @@ The read-only interface exposed to the UI:
 Extends `Contract` with the ability to dispatch intents:
 
 - `dispatch(intent: I)`: Send an intent for processing
+
+Use `asContract()` to expose a `ReactiveContract` to the UI as a read-only `Contract` (state and
+events only, no `dispatch`).
 
 ### Intent Handling Strategies
 
@@ -646,6 +654,11 @@ Handlers can return:
 
 - Single `PartialChange`
 - `Flow<PartialChange>` for multiple updates
+
+Lookup is by exact runtime class: a handler registered for a parent type does not catch subclasses.
+`unregister<T>()` / `unregister(SomeIntent::class.java)` removes a handler again, and
+`IntentHandlerRegistry` is the interface behind the DSL when handlers must be registered outside the
+`contract { ... }` block.
 
 #### HYBRID Strategy with defaultHandler
 
@@ -1099,6 +1112,10 @@ Configuration for HYBRID strategy:
   replaced before handling, so entry-queue `Submitted` does not guarantee handler execution.
 - Handle warnings by throttling producers, checking group tags, and shortening handlers before increasing
   capacity. A full group can eventually fill the contract entry queue and make `dispatch()` return `Full`.
+- `groupCountWarningThreshold`: active-group count that triggers the first warning (default `256`);
+  the threshold doubles for every further warning, and `Int.MAX_VALUE` disables these warnings.
+  A group stays registered while its handler Flow is active, so high-cardinality tags keep channels
+  alive — prefer bucketed tags unless per-value ordering is required.
 
 #### GroupTagSelector
 
@@ -1126,7 +1143,7 @@ caught in handlers or transformers and encoded as state/event changes.
 
 #### Logger
 
-`Logger` is a `fun interface` with a single `log(priority, tag, error, message)` method.
+`Logger` is a `fun interface` with a single `log(priority, tag, cause, message)` method.
 Use the factory `Logger(threshold: Int)` to create a default Android-Log-backed instance
 that filters messages below the given priority level (default: `Logger.WARN`):
 
@@ -1138,10 +1155,10 @@ Logger()
 Logger(Logger.DEBUG)
 
 // Fully custom backend (e.g., Timber)
-val customLogger = Logger { priority, tag, error, message ->
+val customLogger = Logger { priority, tag, cause, message ->
     val msg = buildString {
         append(message())
-        if (error != null) append("\n${error.stackTraceToString()}")
+        if (cause != null) append("\n${cause.stackTraceToString()}")
     }
     when (priority) {
         Logger.DEBUG, Logger.INFO -> Timber.tag(tag).d(msg)
@@ -1238,7 +1255,9 @@ class MyViewModelTest {
     @Before
     fun setUp() {
         Dispatchers.setMain(mainDispatcher)
-        KMvi.configure { KMvi.Configuration() }
+        // The default Logger writes to android.util.Log, which is not mocked in JVM unit tests:
+        // any WARN/ERROR log (for example an unhandled intent) would throw "Method ... not mocked".
+        KMvi.configure { KMvi.Configuration(logger = Logger { _, _, _, _ -> }) }
     }
 
     @After
@@ -1291,10 +1310,10 @@ KMvi.configure {
 }
 
 // Option 2: fully custom backend (e.g., Timber + Crashlytics)
-val customLogger = Logger { priority, tag, error, message ->
+val customLogger = Logger { priority, tag, cause, message ->
     val msg = buildString {
         append(message())
-        if (error != null) append("\n${error.stackTraceToString()}")
+        if (cause != null) append("\n${cause.stackTraceToString()}")
     }
     when (priority) {
         Logger.DEBUG, Logger.INFO -> Timber.tag(tag).d(msg)

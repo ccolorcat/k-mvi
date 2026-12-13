@@ -59,7 +59,7 @@ fun interface GroupTagSelector<in I : Mvi.Intent> {
  * @property groupCountWarningThreshold Active-group count that triggers the first warning; warnings
  *   double thereafter. [Int.MAX_VALUE] disables group-count warnings.
  */
-class HybridStrategyConfig(
+data class HybridStrategyConfig(
     val groupChannelCapacity: Int = Channel.BUFFERED,
     val groupCountWarningThreshold: Int = DEFAULT_GROUP_COUNT_WARNING_THRESHOLD,
 ) {

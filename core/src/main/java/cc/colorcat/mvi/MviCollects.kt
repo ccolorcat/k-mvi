@@ -130,6 +130,7 @@ class EventCollector<E : Mvi.Event> internal constructor(
     /**
      * KClass-based variant for runtime type selection.
      */
+    @Suppress("UNCHECKED_CAST")
     fun <A : E> collectTyped(
         clazz: KClass<A>,
         state: Lifecycle.State,
@@ -137,7 +138,7 @@ class EventCollector<E : Mvi.Event> internal constructor(
     ): Job {
         return flow
             .filter { clazz.isInstance(it) }
-            .map { clazz.java.cast(it) as A }
+            .map { it as A }
             .launchWithLifecycle(owner, state, job, block)
     }
 

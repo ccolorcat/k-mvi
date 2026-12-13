@@ -26,8 +26,10 @@ class IntentHandlersTest {
 
     @Before
     fun setUp() {
+        // Full reset: KMvi is a process-wide singleton, so a partial `copy(...)` would leak state
+        // from earlier tests (and earlier classes) into this one.
         KMvi.configure {
-            copy(
+            KMvi.Configuration(
                 contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 logger = Logger { _, _, _, _ -> },
             )
@@ -181,5 +183,51 @@ class IntentHandlersTest {
 
         assertEquals("inc", r1[0].apply(Mvi.Snapshot(TestState())).state.value)
         assertEquals("dec", r2[0].apply(Mvi.Snapshot(TestState())).state.value)
+    }
+
+    @Test
+    fun `unregister removes the handler and falls back to defaultHandler`() = runBlocking {
+        val defaultHandler = IntentHandler<TestIntent, TestState, TestEvent> {
+            Mvi.PartialChange<TestState, TestEvent> { it.updateState { copy(value = "default") } }
+                .asSingleFlow()
+        }
+        val delegate = IntentHandlerDelegate(defaultHandler)
+        val scope = IntentHandlerScope(delegate)
+        scope.register(TestIntent.Increment::class.java, IntentHandler {
+            Mvi.PartialChange<TestState, TestEvent> { it.updateState { copy(value = "registered") } }
+                .asSingleFlow()
+        })
+
+        assertEquals(
+            "registered",
+            delegate.handle(TestIntent.Increment).toList().single().apply(Mvi.Snapshot(TestState())).state.value,
+        )
+
+        scope.unregister(TestIntent.Increment::class.java)
+
+        assertEquals(
+            "default",
+            delegate.handle(TestIntent.Increment).toList().single().apply(Mvi.Snapshot(TestState())).state.value,
+        )
+    }
+
+    @Test
+    fun `unregister of an unknown intent type is a no-op`() = runBlocking {
+        val delegate = IntentHandlerDelegate<TestIntent, TestState, TestEvent>(defaultHandler = null)
+        val scope = IntentHandlerScope(delegate)
+        scope.registerSingle<TestIntent.Increment> {
+            Mvi.PartialChange { snapshot -> snapshot.updateState { copy(value = "registered") } }
+        }
+
+        // Never registered: removing it must neither throw nor affect other handlers.
+        scope.unregister(TestIntent.Decrement::class.java)
+        assertEquals(
+            "registered",
+            delegate.handle(TestIntent.Increment).toList().single().apply(Mvi.Snapshot(TestState())).state.value,
+        )
+
+        // The reified overload removes the same exact-class registration.
+        scope.unregister<TestIntent.Increment>()
+        assertTrue(delegate.handle(TestIntent.Increment).toList().isEmpty())
     }
 }

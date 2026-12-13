@@ -27,21 +27,26 @@ fun <S : Mvi.State, E : Mvi.Event, C : Mvi.PartialChange<S, E>> C.asSingleFlow()
  *
  * Unlike trailing-edge [debounce], every event resets the sliding window. For example, continuous
  * events with gaps shorter than [timeMillis] produce only the first emission.
+ *
+ * @throws IllegalArgumentException if [timeMillis] is not positive. The check runs immediately,
+ *   before the returned Flow is collected.
  */
 fun <T> Flow<T>.debounceLeading(timeMillis: Long): Flow<T> = debounceLeading(timeMillis, System::nanoTime)
 
-internal fun <T> Flow<T>.debounceLeading(timeMillis: Long, nanoTimeSource: () -> Long): Flow<T> = flow {
+internal fun <T> Flow<T>.debounceLeading(timeMillis: Long, nanoTimeSource: () -> Long): Flow<T> {
     require(timeMillis > 0L) { "timeMillis must be positive" }
-    val windowNanos = TimeUnit.MILLISECONDS.toNanos(timeMillis)
-    var isFirst = true
-    var previousTime = 0L
-    collect { value ->
-        val currentTime = nanoTimeSource()
-        val shouldEmit = isFirst || currentTime - previousTime >= windowNanos
-        isFirst = false
-        previousTime = currentTime
-        if (shouldEmit) {
-            emit(value)
+    return flow {
+        val windowNanos = TimeUnit.MILLISECONDS.toNanos(timeMillis)
+        var isFirst = true
+        var previousTime = 0L
+        collect { value ->
+            val currentTime = nanoTimeSource()
+            val shouldEmit = isFirst || currentTime - previousTime >= windowNanos
+            isFirst = false
+            previousTime = currentTime
+            if (shouldEmit) {
+                emit(value)
+            }
         }
     }
 }
@@ -51,6 +56,10 @@ internal fun <T> Flow<T>.debounceLeading(timeMillis: Long, nanoTimeSource: () ->
  *
  * Collect on the main thread. Use [ProducerScope.trySend] and inspect its result; ignoring a
  * failure drops the intent when the callback channel is full or closed.
+ *
+ * This replaces any listener already set on the view and clears it again when collection stops, so
+ * keep a single active collector per view; a second collector would overwrite the first, and the
+ * first one to finish would clear the listener of the other.
  */
 fun <I : Mvi.Intent> View.doOnClick(block: ProducerScope<I>.() -> Unit): Flow<I> = callbackFlow {
     setOnClickListener {
@@ -64,6 +73,10 @@ fun <I : Mvi.Intent> View.doOnClick(block: ProducerScope<I>.() -> Unit): Flow<I>
  *
  * The callback returns `true` to consume the event. Collect on the main thread and use
  * [ProducerScope.trySend], checking the result when drops are not acceptable.
+ *
+ * This replaces any listener already set on the view and clears it again when collection stops, so
+ * keep a single active collector per view; a second collector would overwrite the first, and the
+ * first one to finish would clear the listener of the other.
  */
 fun <I : Mvi.Intent> View.doOnLongClick(
     block: ProducerScope<I>.() -> Boolean,
@@ -78,6 +91,10 @@ fun <I : Mvi.Intent> View.doOnLongClick(
  * Emits intents from checked-state changes and removes the listener on cancellation.
  *
  * Collect on the main thread. Use [ProducerScope.trySend] and inspect its result.
+ *
+ * This replaces any listener already set on the view and clears it again when collection stops, so
+ * keep a single active collector per view; a second collector would overwrite the first, and the
+ * first one to finish would clear the listener of the other.
  */
 fun <I : Mvi.Intent> CompoundButton.doOnCheckedChange(
     block: ProducerScope<I>.(isChecked: Boolean) -> Unit,

@@ -68,8 +68,10 @@ class IntentTransformersTest {
 
     @Before
     fun setUp() {
+        // Full reset: KMvi is a process-wide singleton, so a partial `copy(...)` would leak state
+        // from earlier tests (and earlier classes) into this one.
         KMvi.configure {
-            copy(
+            KMvi.Configuration(
                 contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 logger = Logger { _, _, _, _ -> },
             )

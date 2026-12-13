@@ -7,7 +7,7 @@ import cc.colorcat.mvi.Mvi
 import cc.colorcat.mvi.TestLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -15,6 +15,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.consumeAsFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flattenMerge
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -35,7 +36,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class InternalExtensionsTest {
@@ -331,31 +331,32 @@ class InternalExtensionsTest {
         assertTrue(replacement.channel.tryReceive().isFailure)
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `groupHandle reopens group closed between lookup and send without duplicate delivery`() = runBlocking {
+    fun `groupHandle reopens a group that closed before accepting the intent`() = runBlocking {
         val openedGroups = AtomicInteger()
         val handledIntents = AtomicInteger()
-        val closedFirstGroup = AtomicBoolean(false)
 
         val results = flow {
             emit(TaggedIntent("race", 1))
         }.groupHandle(
             config = HybridStrategyConfig(
-                groupChannelCapacity = 1,
+                // RENDEZVOUS keeps the intent unbuffered, so a group that never consumes its
+                // channel cannot swallow it silently: the router observes the close and reopens.
+                groupChannelCapacity = Channel.RENDEZVOUS,
                 groupCountWarningThreshold = Int.MAX_VALUE,
             ),
             tagSelector = { it.tag },
-            beforeSend = { group ->
-                if (closedFirstGroup.compareAndSet(false, true)) {
-                    group.close(null)
-                }
-            },
         ) {
-            openedGroups.incrementAndGet()
-            map { intent ->
-                handledIntents.incrementAndGet()
-                intent.id
+            // The first group completes without consuming its channel, so it closes before the
+            // router can hand the intent over; the router must reopen once and deliver exactly once.
+            if (openedGroups.incrementAndGet() == 1) {
+                emptyFlow<Int>()
+            } else {
+                map { intent ->
+                    handledIntents.incrementAndGet()
+                    intent.id
+                }
             }
         }.flattenMerge(Int.MAX_VALUE).toList()
 
@@ -366,7 +367,7 @@ class InternalExtensionsTest {
 
     // --- groupHandle diagnostics ---
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle warns only when active group count reaches doubled thresholds`() = runBlocking {
         val results = flow {
@@ -435,7 +436,7 @@ class InternalExtensionsTest {
         assertTrue(logs.messages(Logger.WARN).none { it.contains("active groups reached") })
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle does not warn below group count threshold`() = runBlocking {
         flow {
@@ -455,7 +456,7 @@ class InternalExtensionsTest {
         assertTrue(logs.messages(Logger.WARN).isEmpty())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle Int_MAX_VALUE threshold disables warnings`() = runBlocking {
         flow {
@@ -473,7 +474,7 @@ class InternalExtensionsTest {
         assertTrue(logs.messages(Logger.WARN).isEmpty())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle BUFFERED warns at 52 of default 64 capacity`() = runBlocking {
         val firstStarted = CompletableDeferred<Unit>()
@@ -522,7 +523,7 @@ class InternalExtensionsTest {
         assertEquals((0..52).toList(), collection.await())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle large bounded capacity does not overflow warning threshold`() = runBlocking {
         val results = flow {
@@ -541,7 +542,7 @@ class InternalExtensionsTest {
         assertTrue(monitoringWarnings().isEmpty())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle backlog warning rearms after backlog drains`() = runBlocking {
         val firstGate = CompletableDeferred<Unit>()
@@ -592,7 +593,7 @@ class InternalExtensionsTest {
         assertTrue(backlogWarnings.all { it.contains("tag(type=java.lang.String") })
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle full warning rearms after backlog drains`() = runBlocking {
         val firstGate = CompletableDeferred<Unit>()
@@ -640,7 +641,7 @@ class InternalExtensionsTest {
         assertEquals(2, fullWarnings().size)
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle warns and blocks unrelated groups when bounded group becomes full`() = runBlocking {
         val gate = CompletableDeferred<Unit>()
@@ -681,7 +682,7 @@ class InternalExtensionsTest {
         assertTrue(saturationWarnings.single().contains("ALL groups will be blocked"))
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle UNLIMITED does not emit percentage or full warnings`() = runBlocking {
         val firstStarted = CompletableDeferred<Unit>()
@@ -717,7 +718,7 @@ class InternalExtensionsTest {
         assertEquals((0..100).toList(), collection.await())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle RENDEZVOUS does not emit percentage or full warnings`() = runBlocking {
         val firstStarted = CompletableDeferred<Unit>()
@@ -755,7 +756,7 @@ class InternalExtensionsTest {
         assertEquals(listOf(0, 1), collection.await())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle CONFLATED keeps latest intent without capacity warnings`() = runBlocking {
         val firstStarted = CompletableDeferred<Unit>()
@@ -791,7 +792,7 @@ class InternalExtensionsTest {
         assertEquals(listOf(0, 100), collection.await())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle preserves same-group order while different groups run concurrently`() = runBlocking {
         val slowStarted = CompletableDeferred<Unit>()
@@ -870,7 +871,7 @@ class InternalExtensionsTest {
         assertEquals(2, openedGroups.get())
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle logs complete upstream failure and propagates it`() {
         val expected = IllegalStateException("upstream exploded")
@@ -901,7 +902,7 @@ class InternalExtensionsTest {
         assertEquals("groupHandle failed, upstream will be cancelled", errors.single().message)
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle propagates group handler failure`() {
         val expected = IllegalStateException("handler exploded")
@@ -959,7 +960,7 @@ class InternalExtensionsTest {
         assertEquals("groupHandle failed, upstream will be cancelled", errors.single().message)
     }
 
-    @OptIn(FlowPreview::class)
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun `groupHandle cancellation does not log failure`() = runBlocking {
         val upstreamWaiting = CompletableDeferred<Unit>()
