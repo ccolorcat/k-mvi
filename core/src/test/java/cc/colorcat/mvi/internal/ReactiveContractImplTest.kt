@@ -1271,7 +1271,7 @@ class ReactiveContractImplTest {
     //
     // Pins the current semantics: in HYBRID, a handler Flow that ends with a pure cancellation
     // exception is treated as a recoverable group completion. The intent is dropped without a
-    // retry, no fatal error is raised, the drop is only logged at DEBUG, and the next intent for
+    // retry, no fatal error is raised, the drop is logged at WARN, and the next intent for
     // the same tag opens a fresh group. CONCURRENT / SEQUENTIAL treat the same exception as fatal.
 
     @Test
@@ -1283,7 +1283,7 @@ class ReactiveContractImplTest {
         KMvi.configure {
             copy(
                 logger = Logger { priority, _, _, message ->
-                    if (priority == Logger.DEBUG && message().contains("Group flow aborted and was removed")) {
+                    if (priority == Logger.WARN && message().contains("was cancelled and removed")) {
                         groupClosed.complete(Unit)
                     }
                 },
@@ -1317,7 +1317,7 @@ class ReactiveContractImplTest {
         )
 
         assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.Increment))
-        // The log is emitted after the group channel is closed and unregistered.
+        // The WARN is emitted after the group channel is closed and unregistered.
         withTimeout(5_000) { groupClosed.await() }
 
         assertEquals("the cancelled intent must not be retried", 1, attempts.get())

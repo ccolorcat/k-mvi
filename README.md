@@ -409,6 +409,11 @@ Combines both approaches:
 - Intents with neither marker use `GroupTagSelector`: the same tag is sequential, different tags run
   in parallel. Prefer stable, low-cardinality business buckets; do not use raw IDs or queries unless
   per-value ordering is required.
+- If a handler Flow ends with a cancellation exception while routing is still active (for example a
+  `withTimeout` inside the handler), the group is closed and removed: its in-flight intent and any
+  buffered intents are dropped without retry, the drop is logged at `WARN`, and the next intent for
+  the same tag opens a new group. Cancellation caused by contract shutdown is only logged at `DEBUG`.
+  Convert expected timeouts inside the handler, for example with `withTimeoutOrNull`.
 
 All groups share one routing coroutine. If one group fills its channel, later intents for every group
 wait until that group has capacity. Throttle high-frequency sources and prevent duplicate submissions
@@ -1235,8 +1240,11 @@ it; either way, the contract remains unavailable. The default `FatalErrorHandler
 the original exception.
 
 A `CancellationException` escaping a handler Flow while the contract scope is still active bypasses
-`retryPolicy` and follows this fatal path; normal contract-scope cancellation does not. Convert an
-expected per-intent timeout inside the handler, for example with `withTimeoutOrNull`, without broadly
+`retryPolicy` and follows this fatal path under `CONCURRENT` and `SEQUENTIAL`; normal contract-scope
+cancellation does not. Under `HYBRID` the same exception is treated as a recoverable group completion
+instead: the in-flight intent and any buffered intents of that group are dropped without retry, the
+drop is logged at `WARN`, and the next intent for the same tag opens a new group. Convert an expected
+per-intent timeout inside the handler, for example with `withTimeoutOrNull`, without broadly
 swallowing parent-scope cancellation.
 
 ### Testing

@@ -985,6 +985,40 @@ class InternalExtensionsTest {
         collection.cancelAndJoin()
 
         assertTrue(logs.entries.none { it.priority == Logger.ERROR })
+        // Shutdown cancellation is not a dropped intent, so it must not be reported at WARN.
+        assertTrue(logs.entries.none { it.priority == Logger.WARN })
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `groupHandle warns when a group handler is cancelled while routing is active`() = runBlocking {
+        val collection = launch {
+            flow {
+                emit(TaggedIntent("cancel", 1))
+                awaitCancellation() // keep routing active while the group is cancelled
+            }.groupHandle(
+                config = HybridStrategyConfig(
+                    groupChannelCapacity = Channel.BUFFERED,
+                    groupCountWarningThreshold = Int.MAX_VALUE,
+                ),
+                tagSelector = { it.tag },
+            ) {
+                map { intent: TaggedIntent ->
+                    if (intent.id == 1) throw CancellationException("handler cancelled")
+                    intent.id
+                }
+            }.flattenMerge(Int.MAX_VALUE).toList()
+        }
+
+        withTimeout(5_000) {
+            while (logs.messages(Logger.WARN).none { it.contains("was cancelled and removed") }) yield()
+        }
+        collection.cancelAndJoin()
+
+        val warnings = logs.messages(Logger.WARN)
+        assertEquals(1, warnings.size)
+        assertTrue(warnings.single().contains("dropped without retry"))
+        assertTrue(logs.entries.none { it.priority == Logger.ERROR })
     }
 
     private fun backlogWarnings(): List<String> =

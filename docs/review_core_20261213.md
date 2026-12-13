@@ -392,3 +392,34 @@ Status: COMPLETE
 
 - 处理后状态：Design 1 仅补注释、Design 2 保持现状、Bug 1 暂缓（已加回归测试）、Design 4 移除 `beforeSend`；其余按两轮复审结论落地，Design 5 / Test 1 / Test 7 暂缓。
 - 处理日期：2026-12-13
+## Bug 1 处理：可恢复 + WARN 日志（2026-12-13）
+
+### 决策
+
+采用**方案 B**：行为保持不变（HYBRID 下 handler 取消 = 可恢复的分组结束——丢弃在途与该分组已缓冲的 Intent、不重试、不进入 fatal、同 tag 的下一个 Intent 重新打开分组），仅把可观测性提升到 **WARN**，并把语义写进公共文档，消除「实现与文档不一致」。未采用方案 A（改为 fatal）与方案 C（丢弃回调 / 策略开关）。
+
+### 实现
+
+- `core/src/main/java/cc/colorcat/mvi/internal/InternalExtensions.kt`
+  - `groupHandle` 在 `flow {}` 开头捕获路由 Job：`val routingJob = currentCoroutineContext()[Job]`。
+  - `openGroup` 的 `onCompletion`：可恢复取消且 `routingJob?.isActive == true` → `logger.w(TAG, closeCause)`，文案包含 tag、cause 名称、「在途与已缓冲 Intent 被丢弃且不重试」「同 tag 下一个 Intent 重新打开分组」与 `withTimeoutOrNull` 建议；路由已结束或已被取消（Contract 关闭）→ 仍为 DEBUG（新增 `Group flow aborted during shutdown and was removed`）；正常完成与非可恢复失败保持 DEBUG。
+  - `groupHandle` KDoc 补充该语义与 WARN/DEBUG 的区分。
+- `IntentHandlers.kt`（`IntentHandler.handle`）、`KMvi.kt`（`RetryPolicy`）、`HandleStrategies.kt`（`HYBRID`）：KDoc 明确「CONCURRENT / SEQUENTIAL 下逃逸取消 fatal；HYBRID 下按可恢复分组处理、丢弃并记 WARN、同 tag 下一个 Intent 重新打开分组」。
+- `README.md` / `README.zh-CN.md`：HYBRID 章节新增一条要点，「Fatal Pipeline Errors」章节改为按策略区分。
+
+### 测试
+
+- `ReactiveContractImplTest`：`HYBRID handler cancellation is recoverable, drops the intent and reopens the group` 改为等待 WARN（新文案 `was cancelled and removed`），断言不变（不重试、`RetryPolicy` 未被调用、不 fatal、同 tag 下一个 Intent 重新打开分组）。
+- `InternalExtensionsTest`：新增 `groupHandle warns when a group handler is cancelled while routing is active`（路由保持活跃时断言恰好一条 WARN、无 ERROR）；`groupHandle cancellation does not log failure` 追加「关闭期不得出现 WARN」断言，用于钉住路由 Job 判据。
+
+### 备注与风险
+
+- WARN 文案刻意避开既有告警过滤子串（`>=80%`、`is FULL`、`active groups reached`），避免影响 `InternalExtensionsTest` 的诊断断言。
+- 判据基于 `routingJob.isActive`：若 handler 取消与 Contract 关闭几乎同时发生，可能记为 DEBUG（保守方向，不会误报）；正常关闭不会产生 WARN。
+- 关闭期不再打印原 `Group flow aborted and was removed` 的 DEBUG，而是新的 shutdown 文案；外部若有日志匹配依赖需同步（仓库内无此类依赖）。
+- 本轮修改同样**未编译、未运行测试**；建议运行 `./gradlew :core:testDebugUnitTest` 验证，重点关注新增的 WARN 用例与 shutdown 无 WARN 断言。
+
+Status: COMPLETE
+
+- Bug 1 处理：方案 B（行为不变 + WARN 日志 + 文档对齐）；未采用方案 A / C。
+- 处理日期：2026-12-13

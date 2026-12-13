@@ -28,6 +28,11 @@ enum class HandleStrategy {
      * Unmarked intents are grouped by [GroupTagSelector] and run sequentially within a tag, in
      * parallel across tags. All groups share one routing coroutine: a full group channel blocks
      * routing for every group.
+     *
+     * If a handler Flow ends with a cancellation exception while routing is still active, the group
+     * is closed and removed: its in-flight intent and any buffered intents are dropped without retry
+     * (logged at WARN), and the next intent for the same tag opens a new group. Non-cancellation
+     * failures still fail the contract.
      */
     HYBRID
 }

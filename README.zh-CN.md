@@ -364,6 +364,10 @@ KMvi.configure {
 - 标记为 `Mvi.Intent.Concurrent` 的 Intent 进入同一个并发组，默认最多 16 个 handler Flow 并发执行
 - 标记为 `Mvi.Intent.Sequential` 的 Intent 进入同一个全局顺序组
 - Intent 可分组（组内顺序，组间并行）
+- 如果 handler Flow 在路由仍活跃时以取消异常结束（例如 handler 内 `withTimeout` 超时），该分组会被
+  关闭并移除：在途 Intent 与该分组已缓冲的 Intent 都会被丢弃且不重试，丢弃会以 `WARN` 记录，同 tag
+  的下一个 Intent 会重新打开一个新分组。由 Contract 关闭引起的取消只记 `DEBUG`。预期的超时应在
+  handler 内转换，例如使用 `withTimeoutOrNull`。
 
 ##### 全局配置（应用级）
 
@@ -1109,8 +1113,10 @@ KMvi.configure {
 返回以抑制异常传播，也可以抛出异常以继续传播；无论哪种方式，Contract 都保持不可用。默认的
 `FatalErrorHandler.Rethrow` 会传播原始异常。
 
-如果 handler Flow 在 Contract scope 仍活跃时抛出 `CancellationException`，该异常会绕过
-`retryPolicy` 并进入上述 fatal 路径；正常的 Contract scope 取消不会。预期的单 Intent 超时应在
+如果 handler Flow 在 Contract scope 仍活跃时抛出 `CancellationException`，在 `CONCURRENT` 与
+`SEQUENTIAL` 下该异常会绕过 `retryPolicy` 并进入上述 fatal 路径；正常的 Contract scope 取消不会。
+在 `HYBRID` 下同样的异常按可恢复的分组结束处理：在途 Intent 与该分组已缓冲的 Intent 会被丢弃且
+不重试，丢弃以 `WARN` 记录，同 tag 的下一个 Intent 会重新打开一个新分组。预期的单 Intent 超时应在
 handler 内转换，例如使用 `withTimeoutOrNull`，不要笼统吞掉父 scope 的取消。
 
 ### 测试

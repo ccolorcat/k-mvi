@@ -6,6 +6,7 @@ import cc.colorcat.mvi.HybridStrategyConfig
 import cc.colorcat.mvi.Mvi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.currentCoroutineContext
@@ -208,6 +209,11 @@ internal suspend fun <I> GroupChannel<I>.sendWithReopen(
  * flow completes, the group channel is closed; intents already buffered but not consumed may be
  * discarded.
  *
+ * A handler flow that ends with a cancellation exception while routing is still active is treated as
+ * a recoverable group completion: the in-flight intent and any buffered intents of that group are
+ * dropped without retry, the drop is logged at WARN, and the next intent for the same tag opens a new
+ * group. Cancellation caused by routing or parent-scope shutdown is logged at DEBUG only.
+ *
  * Equal tags are processed sequentially; different tags may run in parallel. All groups share one
  * routing coroutine, so a full group channel blocks routing for every group. The caller must
  * flatten the outer Flow with high concurrency, for example `flattenMerge(Int.MAX_VALUE)`.
@@ -219,6 +225,9 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
 ): Flow<Flow<R>> = flow {
     // Both the routing coroutine and completed group flows mutate this map.
     val activeGroups = ConcurrentHashMap<Any, GroupChannel<I>>()
+    // Groups are closed by the router itself once routing has finished or been cancelled, so a
+    // cancellation observed after this job is no longer active is shutdown noise, not a dropped intent.
+    val routingJob = currentCoroutineContext()[Job]
     var cause: Throwable? = null
     var nextWarningThreshold = config.groupCountWarningThreshold
 
@@ -266,8 +275,21 @@ internal fun <I : Mvi.Intent, R> Flow<I>.groupHandle(
                             "Group flow completed normally and was removed: ${tag.tagLabel}"
                         }
 
-                        closeCause.isRecoverableCloseCause() -> logger.d(TAG) {
-                            "Group flow aborted and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                        closeCause.isRecoverableCloseCause() -> if (routingJob?.isActive == true) {
+                            // The handler was cancelled while routing still runs: this silently drops
+                            // the in-flight intent and any intents buffered in this group.
+                            logger.w(TAG, closeCause) {
+                                "HYBRID group ${tag.tagLabel} was cancelled and removed: " +
+                                    "cause=${closeCause.diagnosticName}. Its in-flight intent and any " +
+                                    "buffered intents are dropped without retry; the next intent for " +
+                                    "this tag opens a new group. Convert expected timeouts inside the " +
+                                    "handler, for example with withTimeoutOrNull."
+                            }
+                        } else {
+                            logger.d(TAG) {
+                                "Group flow aborted during shutdown and was removed: " +
+                                    "${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                            }
                         }
 
                         else -> logger.d(TAG) {

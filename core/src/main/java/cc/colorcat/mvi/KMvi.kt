@@ -8,7 +8,9 @@ import cc.colorcat.mvi.internal.d
  *
  * Retry is per intent. A retry replays the Flow from the start, including changes already applied
  * and events already emitted. [kotlinx.coroutines.CancellationException] is never offered to this
- * policy; escaping cancellation while the contract is active is fatal.
+ * policy. Escaping cancellation while the contract is active is fatal under
+ * [HandleStrategy.CONCURRENT] and [HandleStrategy.SEQUENTIAL]; under [HandleStrategy.HYBRID] the
+ * intent is dropped instead (logged at WARN) and the group is reopened for the next intent.
  */
 fun interface RetryPolicy<in I : Mvi.Intent> {
     fun shouldRetry(intent: I, attempt: Long, cause: Throwable): Boolean
