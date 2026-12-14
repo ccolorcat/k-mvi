@@ -17,6 +17,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -56,7 +57,10 @@ class KMviTest {
 
     @Test
     fun `configure with custom values`() {
-        val customLogger = Logger { _, _, _, _ -> }
+        val logs = mutableListOf<Triple<Int, String, String>>()
+        val customLogger = Logger { priority, tag, _, message ->
+            logs += Triple(priority, tag, message())
+        }
         val customFatalErrorHandler = FatalErrorHandler { throw it }
 
         KMvi.configure {
@@ -67,7 +71,13 @@ class KMviTest {
             )
         }
 
+        assertEquals(HandleStrategy.SEQUENTIAL, KMvi.handleStrategy)
         assertSame(customFatalErrorHandler, KMvi.errorHandler)
+        assertSame(customLogger, KMvi.logger)
+        val configureLog = logs.single()
+        assertEquals(Logger.DEBUG, configureLog.first)
+        assertEquals(TAG, configureLog.second)
+        assertTrue(configureLog.third.contains("handleStrategy=SEQUENTIAL"))
     }
 
     @Test
@@ -277,18 +287,23 @@ class KMviTest {
 
     @Test
     fun `configure can be called multiple times`() {
+        val firstLogger = Logger { _, _, _, _ -> }
+        val secondLogger = Logger { _, _, _, _ -> }
         KMvi.configure {
             copy(
                 handleStrategy = HandleStrategy.CONCURRENT,
-                logger = Logger { _, _, _, _ -> },
+                logger = firstLogger,
             )
         }
         KMvi.configure {
             copy(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
-                logger = Logger { _, _, _, _ -> },
+                logger = secondLogger,
             )
         }
+
+        assertEquals(HandleStrategy.SEQUENTIAL, KMvi.handleStrategy)
+        assertSame(secondLogger, KMvi.logger)
     }
 
     @Test
