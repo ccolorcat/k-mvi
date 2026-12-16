@@ -7,7 +7,8 @@ import kotlinx.coroutines.channels.Channel
 /**
  * Configuration for the dispatch entry queue.
  *
- * `SUBMITTED` from [ReactiveContract.dispatch] only means the queue policy accepted the request.
+ * [DispatchResult.Submitted] from [ReactiveContract.dispatch] only means the queue policy accepted
+ * the request.
  * With a non-`SUSPEND` overflow policy, Kotlinx materializes [Channel.BUFFERED] and
  * [Channel.RENDEZVOUS] as channels with effective capacity `1`.
  *

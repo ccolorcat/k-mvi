@@ -11,7 +11,9 @@ import cc.colorcat.mvi.internal.d
  * policy. Escaping cancellation while the contract is active is fatal under
  * [HandleStrategy.CONCURRENT] and [HandleStrategy.SEQUENTIAL]; under [HandleStrategy.HYBRID] it is
  * handled as a recoverable group completion (logged at WARN): accepted intents may be dropped and an
- * intent not yet accepted may be retried once by the router.
+ * intent not yet accepted may be retried once by the router. A [kotlinx.coroutines.CancellationException]
+ * whose cause chain ends in a non-cancellation exception is unwrapped to that failure and takes the
+ * fatal path under every strategy.
  */
 fun interface RetryPolicy<in I : Mvi.Intent> {
     fun shouldRetry(intent: I, attempt: Long, cause: Throwable): Boolean

@@ -18,7 +18,8 @@ internal fun requireSupportedChannelConfig(
 ) {
     val isNamedConst = capacity == Channel.BUFFERED || capacity == Channel.CONFLATED || capacity == Channel.RENDEZVOUS
     require(isNamedConst || capacity > 0) {
-        "$name must use Channel.BUFFERED, Channel.CONFLATED, Channel.RENDEZVOUS, or any positive Int, but capacity was $capacity"
+        "$name must use Channel.BUFFERED, Channel.CONFLATED, Channel.RENDEZVOUS, " +
+            "or any positive Int, but capacity was $capacity"
     }
 
     require(capacity != Channel.CONFLATED || onBufferOverflow == BufferOverflow.SUSPEND) {

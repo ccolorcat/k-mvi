@@ -27,7 +27,10 @@ fun <S : Mvi.State> Flow<S>.collectState(
     owner: LifecycleOwner,
     state: Lifecycle.State = Lifecycle.State.STARTED,
     collector: StateCollector<S>.() -> Unit,
-): Job = StateCollector(this, owner, state).apply(collector).job
+): Job {
+    requireSupportedLifecycleState(state)
+    return StateCollector(this, owner, state).apply(collector).job
+}
 
 /**
  * DSL scope for state collectors sharing one supervisor and lifecycle.
@@ -99,7 +102,10 @@ fun <E : Mvi.Event> Flow<E>.collectEvent(
     owner: LifecycleOwner,
     state: Lifecycle.State = Lifecycle.State.STARTED,
     collector: EventCollector<E>.() -> Unit,
-): Job = EventCollector(this, owner, state).apply(collector).job
+): Job {
+    requireSupportedLifecycleState(state)
+    return EventCollector(this, owner, state).apply(collector).job
+}
 
 /**
  * DSL scope for event collectors sharing one supervisor and lifecycle.
@@ -172,9 +178,12 @@ fun <I : Mvi.Intent> Flow<I>.dispatchWithLifecycle(
     owner: LifecycleOwner,
     state: Lifecycle.State = Lifecycle.State.STARTED,
     dispatch: (I) -> Unit,
-): Job = owner.lifecycleScope.launch {
-    owner.repeatOnLifecycle(state) {
-        collect { dispatch(it) }
+): Job {
+    requireSupportedLifecycleState(state)
+    return owner.lifecycleScope.launch {
+        owner.repeatOnLifecycle(state) {
+            collect { dispatch(it) }
+        }
     }
 }
 
@@ -186,8 +195,18 @@ inline fun <T> Flow<T>.launchWithLifecycle(
     state: Lifecycle.State = Lifecycle.State.STARTED,
     context: CoroutineContext = EmptyCoroutineContext,
     crossinline block: suspend (T) -> Unit,
-): Job = owner.lifecycleScope.launch(context) {
-    owner.repeatOnLifecycle(state) {
-        this@launchWithLifecycle.collect { block(it) }
+): Job {
+    requireSupportedLifecycleState(state)
+    return owner.lifecycleScope.launch(context) {
+        owner.repeatOnLifecycle(state) {
+            this@launchWithLifecycle.collect { block(it) }
+        }
+    }
+}
+
+@PublishedApi
+internal fun requireSupportedLifecycleState(state: Lifecycle.State) {
+    require(state != Lifecycle.State.INITIALIZED) {
+        "Lifecycle.State.INITIALIZED cannot be used; pass CREATED or a later state."
     }
 }

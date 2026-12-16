@@ -65,8 +65,8 @@ All from repo root with Gradle wrapper.
 ```
 UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
   → IntentTransformer (strategy routing)
-  → IntentHandler.handle(intent): Flow<PartialChange>
-  → retryWhen (RetryPolicy, per handler Flow)
+  → IntentHandlerDelegate.handle(intent): Flow<PartialChange>
+      (resolve handler → retryWhen(RetryPolicy) → normalize cancellation)
   → scan(PartialChange::apply) → Snapshot
   → catch { errorHandler.handle(cause) }
   → flowOn(Default) + buffer(64, DROP_OLDEST)  ┄ fused into one channel
@@ -149,14 +149,15 @@ UI → dispatch(intent) → intentsChannel (capacity 256, SUSPEND)
 | `HandleStrategies.kt` | `HandleStrategy` enum, `HybridStrategyConfig`, `GroupTagSelector` |
 | `ContractConfig.kt` | Contract-level queue and buffer config |
 | `IntentQueueConfig.kt` | Dispatch queue config nested in `ContractConfig` |
-| `IntentHandlers.kt` | `IntentHandler`, `IntentHandlerRegistry`, `IntentHandlerScope` |
+| `IntentHandlers.kt` | `IntentHandler`, `IntentHandlerRegistry`, `IntentHandlerScope`, `IntentHandlerDelegate` |
 | `IntentTransformers.kt` | `IntentTransformer`, strategy routing, marker classification |
 | `MviViewModels.kt` | `ViewModel.contract(...)` — two APIs (transformer + handler) |
 | `MviCollects.kt` | `collectState`, `collectEvent`, lifecycle-aware DSL builders |
 | `MviExtensions.kt` | `doOnClick`, `debounceLeading`, `asSingleFlow` |
 | `Logger.kt` | `Logger` fun interface with Android `Log` backend |
 | `internal/ReactiveContractImpl.kt` | `CoreReactiveContract` + `StrategyReactiveContract` runtime |
-| `internal/InternalExtensions.kt` | `groupHandle`, `diagnosticName`, group diagnostics |
+| `internal/InternalExtensions.kt` | `groupHandle` entry, `GroupChannel`, group diagnostics helpers |
+| `internal/HybridGroupRouter.kt` | HYBRID group routing state, group send/reopen logic, handler flows, and cleanup |
 
 ### Sample App (`app/src/main/java/cc/colorcat/mvi/sample/`)
 - `count/` — sequential intents, distributed `register()` style

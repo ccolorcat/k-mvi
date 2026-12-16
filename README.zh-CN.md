@@ -1118,7 +1118,8 @@ KMvi.configure {
 在 `HYBRID` 下同样的异常按可恢复的分组结束处理：该分组已接受的 Intent（在途或已缓冲）会被丢弃且
 不重试，尚未被接受的 Intent 可能在替换分组上重试一次，丢弃以 `WARN` 记录，同 tag 的下一个 Intent
 会重新打开一个新分组。预期的单 Intent 超时应在 handler 内转换，例如使用 `withTimeoutOrNull`，不要
-笼统吞掉父 scope 的取消。
+笼统吞掉父 scope 的取消。若 `CancellationException` 的 cause 链最终指向非取消异常，则会解包为
+该真实失败，并在所有策略下都会进入 fatal 路径。
 
 ### 测试
 

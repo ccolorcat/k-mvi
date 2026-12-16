@@ -50,7 +50,10 @@ class KMviTest {
         assertEquals(ContractConfig.DEFAULT_EVENT_BUFFER_CAPACITY, config.contractConfig.eventBufferCapacity)
         assertEquals(64, config.contractConfig.snapshotBufferCapacity)
         assertEquals(16, config.contractConfig.eventBufferCapacity)
-        assertEquals(HybridStrategyConfig.DEFAULT_GROUP_COUNT_WARNING_THRESHOLD, config.hybridStrategyConfig.groupCountWarningThreshold)
+        assertEquals(
+            HybridStrategyConfig.DEFAULT_GROUP_COUNT_WARNING_THRESHOLD,
+            config.hybridStrategyConfig.groupCountWarningThreshold,
+        )
         assertEquals(256, HybridStrategyConfig.DEFAULT_GROUP_COUNT_WARNING_THRESHOLD)
         assertSame(FatalErrorHandler.Rethrow, config.errorHandler)
     }
@@ -312,8 +315,14 @@ class KMviTest {
         // side effects, so retry is opt-in per app via a custom RetryPolicy. See RetryPolicy KDoc.
         val policy = KMvi.retryPolicy
 
-        assertFalse("IOException must not retry by default", policy.shouldRetry(TestIntent.LoadUser, 0, IOException("network")))
-        assertFalse("RuntimeException must not retry", policy.shouldRetry(TestIntent.LoadUser, 0, RuntimeException("bug")))
+        assertFalse(
+            "IOException must not retry by default",
+            policy.shouldRetry(TestIntent.LoadUser, 0, IOException("network")),
+        )
+        assertFalse(
+            "RuntimeException must not retry",
+            policy.shouldRetry(TestIntent.LoadUser, 0, RuntimeException("bug")),
+        )
         assertFalse("Error must not retry", policy.shouldRetry(TestIntent.LoadUser, 1, Error("fatal")))
     }
 }

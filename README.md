@@ -1247,7 +1247,9 @@ instead: intents already accepted by that group (in flight or buffered) are drop
 intent still waiting to be accepted may be retried once on the replacement group, the cancellation is
 logged at `WARN`, and the next intent for the same tag opens a new group. Convert an expected
 per-intent timeout inside the handler, for example with `withTimeoutOrNull`, without broadly
-swallowing parent-scope cancellation.
+swallowing parent-scope cancellation. A `CancellationException` whose cause chain ends in a
+non-cancellation exception is unwrapped to that failure and follows the fatal path under every
+strategy.
 
 ### Testing
 

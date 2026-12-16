@@ -88,11 +88,12 @@ internal open class CoreReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.
             }
         }
         .catch { cause ->
-            if (cause is CancellationException && !scopeJob.isActive) throw cause
+            val error = cause.unwrapHandlerCancellation()
+            if (error is CancellationException && !scopeJob.isActive) throw error
 
             intentsChannel.cancel()
-            logger.e(TAG, cause) { "MVI pipeline failed." }
-            errorHandler.handle(cause)
+            logger.e(TAG, error) { "MVI pipeline failed." }
+            errorHandler.handle(error)
         }
         .flowOn(Dispatchers.Default)
         .buffer(
@@ -152,7 +153,6 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
     scope: CoroutineScope,
     initState: S,
     contractConfig: ContractConfig,
-    retryPolicy: RetryPolicy<I>,
     errorHandler: FatalErrorHandler,
     handleStrategy: HandleStrategy,
     hybridStrategyConfig: HybridStrategyConfig,
@@ -163,7 +163,7 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
     initState = initState,
     contractConfig = contractConfig,
     errorHandler = errorHandler,
-    transformer = strategyTransformer(handleStrategy, hybridStrategyConfig, groupTagSelector, delegate, retryPolicy),
+    transformer = strategyTransformer(handleStrategy, hybridStrategyConfig, groupTagSelector, delegate),
 ) {
     constructor(
         scope: CoroutineScope,
@@ -179,12 +179,11 @@ internal class StrategyReactiveContract<I : Mvi.Intent, S : Mvi.State, E : Mvi.E
         scope = scope,
         initState = initState,
         contractConfig = contractConfig,
-        retryPolicy = retryPolicy,
         errorHandler = errorHandler,
         handleStrategy = handleStrategy,
         hybridStrategyConfig = hybridStrategyConfig,
         groupTagSelector = groupTagSelector,
-        delegate = IntentHandlerDelegate(defaultHandler),
+        delegate = IntentHandlerDelegate(defaultHandler, retryPolicy),
     )
 
     /**

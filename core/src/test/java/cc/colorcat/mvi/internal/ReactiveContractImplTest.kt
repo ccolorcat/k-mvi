@@ -15,7 +15,7 @@ import cc.colorcat.mvi.Mvi
 import cc.colorcat.mvi.RetryPolicy
 import cc.colorcat.mvi.TestLogger
 import cc.colorcat.mvi.asSingleFlow
-import cc.colorcat.mvi.strategyTransformer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -79,6 +79,8 @@ class ReactiveContractImplTest {
         data object Increment : TestIntent
         data object Decrement : TestIntent
         data class SetData(val value: String) : TestIntent
+        data object ConcurrentFail : TestIntent, Mvi.Intent.Concurrent
+        data object ConcurrentSuccess : TestIntent, Mvi.Intent.Concurrent
     }
 
     @Before
@@ -126,7 +128,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -156,7 +158,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -188,7 +190,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -224,7 +226,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -254,6 +256,44 @@ class ReactiveContractImplTest {
     }
 
     @Test
+    fun `PartialChange apply exception is not offered to RetryPolicy`() = runBlocking {
+        val fatal = CompletableDeferred<Throwable>()
+        val retryCalls = AtomicInteger(0)
+        val contractScope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
+        val contract = CoreReactiveContract(
+            scope = contractScope,
+            initState = TestState(),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
+            errorHandler = recordingFatalHandler(fatal),
+            transformer = testStrategyTransformer(
+                handleStrategy = HandleStrategy.SEQUENTIAL,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    Mvi.PartialChange<TestState, TestEvent> {
+                        throw IllegalStateException("bad reducer")
+                    }.asSingleFlow()
+                },
+                retryPolicy = { _, _, _ ->
+                    retryCalls.incrementAndGet()
+                    true
+                },
+            ),
+        )
+
+        try {
+            contract.dispatch(TestIntent.Increment)
+
+            val fatalError = withTimeout(1_000) { fatal.await() }
+            assertTrue(fatalError is IllegalStateException)
+            assertEquals("bad reducer", fatalError.message)
+            assertEquals("reducer failures must not reach RetryPolicy", 0, retryCalls.get())
+        } finally {
+            contractScope.cancel()
+        }
+    }
+
+    @Test
     fun `active handler cancellation invokes fatalErrorHandler and makes contract unavailable`() = runBlocking {
         val fatal = CompletableDeferred<Throwable>()
         val contractScope = CoroutineScope(SupervisorJob())
@@ -262,7 +302,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -280,6 +320,46 @@ class ReactiveContractImplTest {
 
             val fatalError = withTimeout(1_000) { fatal.await() }
             assertTrue(fatalError is TimeoutCancellationException)
+            assertTrue(contractScope.isActive)
+            assertEquals(DispatchResult.Unavailable, contract.dispatch(TestIntent.Decrement))
+            assertEquals(TestState(), contract.stateFlow.value)
+        } finally {
+            contractScope.cancel()
+        }
+    }
+
+    @Test
+    fun `CONCURRENT handler cancellation invokes fatalErrorHandler with the original cancellation`() = runBlocking {
+        val fatal = CompletableDeferred<Throwable>()
+        val retryCalls = AtomicInteger(0)
+        val contractScope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
+        val contract = CoreReactiveContract(
+            scope = contractScope,
+            initState = TestState(),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
+            errorHandler = recordingFatalHandler(fatal),
+            transformer = testStrategyTransformer(
+                handleStrategy = HandleStrategy.CONCURRENT,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    flow {
+                        withTimeout(1) { awaitCancellation() }
+                    }
+                },
+                retryPolicy = { _, _, _ ->
+                    retryCalls.incrementAndGet()
+                    true
+                },
+            ),
+        )
+
+        try {
+            assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.Increment))
+
+            val fatalError = withTimeout(1_000) { fatal.await() }
+            assertTrue(fatalError is TimeoutCancellationException)
+            assertEquals("cancellation must not reach RetryPolicy", 0, retryCalls.get())
             assertTrue(contractScope.isActive)
             assertEquals(DispatchResult.Unavailable, contract.dispatch(TestIntent.Decrement))
             assertEquals(TestState(), contract.stateFlow.value)
@@ -327,7 +407,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -361,7 +441,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -405,7 +485,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -457,7 +537,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(localFatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -491,7 +571,7 @@ class ReactiveContractImplTest {
             initState = TestState(count = 99, data = "init"),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -512,7 +592,7 @@ class ReactiveContractImplTest {
                 initState = TestState(),
                 contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = -3)),
                 errorHandler = FatalErrorHandler.Rethrow,
-                transformer = strategyTransformer(
+                transformer = testStrategyTransformer(
                     handleStrategy = HandleStrategy.CONCURRENT,
                     hybridStrategyConfig = HybridStrategyConfig(),
                     groupTagSelector = GroupTagSelector.byClass(),
@@ -534,7 +614,7 @@ class ReactiveContractImplTest {
                 initState = TestState(),
                 contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
                 errorHandler = FatalErrorHandler.Rethrow,
-                transformer = strategyTransformer(
+                transformer = testStrategyTransformer(
                     handleStrategy = HandleStrategy.CONCURRENT,
                     hybridStrategyConfig = HybridStrategyConfig(),
                     groupTagSelector = GroupTagSelector.byClass(),
@@ -562,7 +642,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -594,7 +674,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -625,7 +705,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -703,7 +783,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -747,7 +827,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -857,7 +937,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -885,7 +965,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 0)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -927,7 +1007,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = Channel.RENDEZVOUS)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -985,7 +1065,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = Channel.CONFLATED)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -1036,7 +1116,7 @@ class ReactiveContractImplTest {
                 onBufferOverflow = BufferOverflow.DROP_LATEST,
             )),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -1087,7 +1167,7 @@ class ReactiveContractImplTest {
                 onBufferOverflow = BufferOverflow.DROP_OLDEST,
             )),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -1133,7 +1213,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = Channel.UNLIMITED)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -1173,7 +1253,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -1207,7 +1287,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -1240,7 +1320,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.SEQUENTIAL,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),
@@ -1295,7 +1375,7 @@ class ReactiveContractImplTest {
             initState = TestState(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = recordingFatalHandler(fatal),
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.HYBRID,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 // A constant tag keeps both intents in the same fallback group.
@@ -1331,5 +1411,103 @@ class ReactiveContractImplTest {
         assertEquals(1, state.count)
         assertEquals(2, attempts.get())
         assertFalse(fatal.isCompleted)
+    }
+
+    @Test
+    fun `HYBRID concurrent handler cancellation is recoverable and reopens the group`() = runBlocking {
+        val fatal = CompletableDeferred<Throwable>()
+        val groupClosed = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger(0)
+        val retryCalls = AtomicInteger(0)
+        KMvi.configure {
+            copy(
+                logger = Logger { priority, _, _, message ->
+                    if (priority == Logger.WARN && message().contains("was cancelled and removed")) {
+                        groupClosed.complete(Unit)
+                    }
+                },
+            )
+        }
+
+        val contract = CoreReactiveContract(
+            scope = testScope,
+            initState = TestState(),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
+            errorHandler = recordingFatalHandler(fatal),
+            transformer = testStrategyTransformer(
+                handleStrategy = HandleStrategy.HYBRID,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector.byClass(),
+                retryPolicy = { _, _, _ ->
+                    retryCalls.incrementAndGet()
+                    true
+                },
+                handler = IntentHandler<TestIntent, TestState, TestEvent> { intent ->
+                    flow {
+                        attempts.incrementAndGet()
+                        if (intent == TestIntent.ConcurrentFail) {
+                            withTimeout(1) { awaitCancellation() }
+                        }
+                        emit(Mvi.PartialChange<TestState, TestEvent> { it.updateState { copy(count = count + 1) } })
+                    }
+                },
+            ),
+        )
+
+        assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.ConcurrentFail))
+        // The WARN is emitted after the shared concurrent group channel is closed and unregistered.
+        withTimeout(5_000) { groupClosed.await() }
+
+        assertEquals("the cancelled intent must not be retried", 1, attempts.get())
+        assertEquals("cancellation must not reach RetryPolicy", 0, retryCalls.get())
+        assertFalse("cancellation must not be fatal in HYBRID", fatal.isCompleted)
+        assertEquals(TestState(), contract.stateFlow.value)
+
+        assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.ConcurrentSuccess))
+        val state = withTimeout(5_000) { contract.stateFlow.first { it.count == 1 } }
+        assertEquals(1, state.count)
+        assertEquals(2, attempts.get())
+        assertFalse(fatal.isCompleted)
+    }
+
+    @Test
+    fun `HYBRID cancellation wrapping a real failure is fatal`() = runBlocking {
+        val fatal = CompletableDeferred<Throwable>()
+        val retryCalls = AtomicInteger(0)
+        val contractScope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
+        val contract = CoreReactiveContract(
+            scope = contractScope,
+            initState = TestState(),
+            contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
+            errorHandler = recordingFatalHandler(fatal),
+            transformer = testStrategyTransformer(
+                handleStrategy = HandleStrategy.HYBRID,
+                hybridStrategyConfig = HybridStrategyConfig(),
+                groupTagSelector = GroupTagSelector { "same-tag" },
+                retryPolicy = { _, _, _ ->
+                    retryCalls.incrementAndGet()
+                    true
+                },
+                handler = IntentHandler<TestIntent, TestState, TestEvent> {
+                    flow {
+                        throw CancellationException("handler cancelled", IOException("real failure"))
+                    }
+                },
+            ),
+        )
+
+        try {
+            assertEquals(DispatchResult.Submitted, contract.dispatch(TestIntent.Increment))
+
+            val fatalError = withTimeout(1_000) { fatal.await() }
+            assertTrue(fatalError is IOException)
+            assertEquals("real failure", fatalError.message)
+            assertEquals("cancellation must not reach RetryPolicy", 0, retryCalls.get())
+            assertTrue(contractScope.isActive)
+            assertEquals(DispatchResult.Unavailable, contract.dispatch(TestIntent.Decrement))
+            assertEquals(TestState(), contract.stateFlow.value)
+        } finally {
+            contractScope.cancel()
+        }
     }
 }

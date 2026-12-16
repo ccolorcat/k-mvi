@@ -10,15 +10,20 @@ import cc.colorcat.mvi.Logger
 import cc.colorcat.mvi.Mvi
 import cc.colorcat.mvi.TestLogger
 import cc.colorcat.mvi.asSingleFlow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TestRule
+import java.util.concurrent.atomic.AtomicInteger
 
 class IntentHandlersTest {
 
@@ -229,5 +234,63 @@ class IntentHandlersTest {
         // The reified overload removes the same exact-class registration.
         scope.unregister<TestIntent.Increment>()
         assertTrue(delegate.handle(TestIntent.Increment).toList().isEmpty())
+    }
+
+    @Test
+    fun `delegate retries collection failures through RetryPolicy`() = runBlocking {
+        val attempts = AtomicInteger(0)
+        val delegate = IntentHandlerDelegate<TestIntent, TestState, TestEvent>(
+            defaultHandler = IntentHandler {
+                flow {
+                    if (attempts.getAndIncrement() == 0) throw IllegalStateException("transient")
+                    emit(Mvi.PartialChange<TestState, TestEvent> { it.updateState { copy(value = "retried") } })
+                }
+            },
+            retryPolicy = { _, attempt, _ -> attempt == 0L },
+        )
+
+        val changes = delegate.handle(TestIntent.Increment).toList()
+
+        assertEquals(2, attempts.get())
+        assertEquals("retried", changes.single().apply(Mvi.Snapshot(TestState())).state.value)
+    }
+
+    @Test
+    fun `delegate never offers handler cancellation to RetryPolicy`() = runBlocking {
+        val cancellation = CancellationException("handler cancelled")
+        var retryCalls = 0
+        val delegate = IntentHandlerDelegate<TestIntent, TestState, TestEvent>(
+            defaultHandler = IntentHandler {
+                flow { throw cancellation }
+            },
+            retryPolicy = { _, _, _ ->
+                retryCalls++
+                true
+            },
+        )
+
+        val thrown = assertThrows(HandlerCancellationException::class.java) {
+            runBlocking { delegate.handle(TestIntent.Increment).toList() }
+        }
+
+        assertSame(cancellation, thrown.cancellation)
+        assertEquals(0, retryCalls)
+    }
+
+    @Test
+    fun `delegate unwraps a cancellation carrying a real failure`() = runBlocking {
+        val failure = IllegalStateException("real failure")
+        val delegate = IntentHandlerDelegate<TestIntent, TestState, TestEvent>(
+            defaultHandler = IntentHandler {
+                flow { throw CancellationException("handler cancelled", failure) }
+            },
+            retryPolicy = { _, _, _ -> false },
+        )
+
+        val thrown = assertThrows(IllegalStateException::class.java) {
+            runBlocking { delegate.handle(TestIntent.Increment).toList() }
+        }
+
+        assertSame(failure, thrown)
     }
 }

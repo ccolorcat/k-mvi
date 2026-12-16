@@ -11,7 +11,6 @@ import cc.colorcat.mvi.KMvi
 import cc.colorcat.mvi.Logger
 import cc.colorcat.mvi.Mvi
 import cc.colorcat.mvi.TestLogger
-import cc.colorcat.mvi.strategyTransformer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +79,7 @@ class PipelineFailureSemanticsTest {
             initState = S(),
             contractConfig = ContractConfig(intentQueue = IntentQueueConfig(capacity = 64)),
             errorHandler = FatalErrorHandler.Rethrow,
-            transformer = strategyTransformer(
+            transformer = testStrategyTransformer(
                 handleStrategy = HandleStrategy.CONCURRENT,
                 hybridStrategyConfig = HybridStrategyConfig(),
                 groupTagSelector = GroupTagSelector.byClass(),

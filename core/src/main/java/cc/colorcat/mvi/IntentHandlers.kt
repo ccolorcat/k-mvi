@@ -1,20 +1,28 @@
 package cc.colorcat.mvi
 
+import cc.colorcat.mvi.internal.HandlerCancellationException
 import cc.colorcat.mvi.internal.TAG
 import cc.colorcat.mvi.internal.diagnosticName
 import cc.colorcat.mvi.internal.i
 import cc.colorcat.mvi.internal.logger
+import cc.colorcat.mvi.internal.nonCancellationCauseOrNull
 import cc.colorcat.mvi.internal.w
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Turns an intent into a cold Flow of snapshot changes.
  *
  * Keep [handle] synchronous and lightweight. Put suspend, I/O, and fallible work inside the
- * returned Flow so the configured strategy and [RetryPolicy] can manage it.
+ * returned Flow so retry handling and the configured strategy can manage it.
  */
 fun interface IntentHandler<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> {
     /**
@@ -26,7 +34,10 @@ fun interface IntentHandler<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> {
      * [HandleStrategy.HYBRID] it is treated as a recoverable group completion instead: intents
      * already accepted by that group (in flight or buffered) are dropped, an intent not yet accepted
      * may be retried once on the replacement group, a WARN is logged, and the next intent for the
-     * same tag opens a new group.
+     * same tag opens a new group. A [kotlinx.coroutines.CancellationException] whose cause chain
+     * contains a non-cancellation failure is unwrapped to that failure and reaches the fatal path
+     * under every strategy; convert expected timeouts inside the handler, for example with
+     * `withTimeoutOrNull`.
      */
     fun handle(intent: I): Flow<Mvi.PartialChange<S, E>>
 }
@@ -51,10 +62,12 @@ interface IntentHandlerRegistry<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> {
 /**
  * Thread-safe handler registry with an optional default fallback.
  *
- * Unhandled intents log a warning and produce no changes.
+ * Handler execution, including [RetryPolicy] handling, happens here so strategies only schedule the
+ * returned changes. Unhandled intents log a warning and produce no changes.
  */
 internal class IntentHandlerDelegate<I : Mvi.Intent, S : Mvi.State, E : Mvi.Event>(
     private val defaultHandler: IntentHandler<I, S, E>?,
+    private val retryPolicy: RetryPolicy<I> = RetryPolicy { _, _, _ -> false },
 ) : IntentHandlerRegistry<I, S, E>, IntentHandler<I, S, E> {
     private val handlers = ConcurrentHashMap<Class<*>, IntentHandler<*, S, E>>()
 
@@ -78,13 +91,33 @@ internal class IntentHandlerDelegate<I : Mvi.Intent, S : Mvi.State, E : Mvi.Even
                     "Handling intent with default handler: ${intent.diagnosticName}"
                 }
             }
-            return handler.handle(intent)
+            return execute(handler, intent)
         }
 
         logger.w(TAG) {
             "Ignoring unhandled intent: ${intent.diagnosticName} (no matching registered handler, no default handler)"
         }
         return emptyFlow()
+    }
+
+    private fun execute(handler: IntentHandler<I, S, E>, intent: I): Flow<Mvi.PartialChange<S, E>> {
+        return flow {
+            // Construction exceptions bypass RetryPolicy, matching IntentHandler.handle's contract.
+            val changes = handler.handle(intent)
+            emitAll(
+                changes.retryWhen { cause, attempt ->
+                    cause !is CancellationException && retryPolicy.shouldRetry(intent, attempt, cause)
+                },
+            )
+        }.catch { cause ->
+            if (cause is CancellationException && currentCoroutineContext().isActive) {
+                val failure = cause.nonCancellationCauseOrNull()
+                // A cancellation wrapping a real failure is a failure; surface that failure.
+                if (failure != null) throw failure
+                throw HandlerCancellationException(cause)
+            }
+            throw cause
+        }
     }
 }
 

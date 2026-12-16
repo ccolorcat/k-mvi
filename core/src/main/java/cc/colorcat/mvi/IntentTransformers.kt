@@ -8,13 +8,11 @@ import cc.colorcat.mvi.internal.groupHandle
 import cc.colorcat.mvi.internal.i
 import cc.colorcat.mvi.internal.logger
 import cc.colorcat.mvi.internal.w
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flatMapConcat
 import kotlinx.coroutines.flow.flatMapMerge
 import kotlinx.coroutines.flow.flattenMerge
-import kotlinx.coroutines.flow.retryWhen
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -35,9 +33,9 @@ internal fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> strategyTransformer(
     hybridStrategyConfig: HybridStrategyConfig,
     groupTagSelector: GroupTagSelector<I>,
     handler: IntentHandler<I, S, E>,
-    retryPolicy: RetryPolicy<I>,
 ): IntentTransformer<I, S, E> {
-    return StrategyIntentTransformer(handleStrategy, hybridStrategyConfig, groupTagSelector, handler, retryPolicy)
+    // Execution concerns such as retries and cancellation normalization belong to the handler.
+    return StrategyIntentTransformer(handleStrategy, hybridStrategyConfig, groupTagSelector, handler)
 }
 
 internal fun <I : Mvi.Intent, S : Mvi.State, E : Mvi.Event> Flow<I>.toPartialChange(
@@ -52,15 +50,8 @@ internal class StrategyIntentTransformer<I : Mvi.Intent, S : Mvi.State, E : Mvi.
     private val hybridStrategyConfig: HybridStrategyConfig,
     private val groupTagSelector: GroupTagSelector<I>,
     private val handler: IntentHandler<I, S, E>,
-    private val retryPolicy: RetryPolicy<I>,
 ) : IntentTransformer<I, S, E> {
     private val conflictIntentTypes = ConcurrentHashMap.newKeySet<Class<*>>()
-
-    private fun handleWithRetry(intent: I): Flow<Mvi.PartialChange<S, E>> {
-        return handler.handle(intent).retryWhen { cause, attempt ->
-            cause !is CancellationException && retryPolicy.shouldRetry(intent, attempt, cause)
-        }
-    }
 
     override fun transform(intentFlow: Flow<I>): Flow<Mvi.PartialChange<S, E>> {
         logger.i(TAG) {
@@ -71,8 +62,8 @@ internal class StrategyIntentTransformer<I : Mvi.Intent, S : Mvi.State, E : Mvi.
             }
         }
         return when (handleStrategy) {
-            HandleStrategy.CONCURRENT -> intentFlow.flatMapMerge { handleWithRetry(it) }
-            HandleStrategy.SEQUENTIAL -> intentFlow.flatMapConcat { handleWithRetry(it) }
+            HandleStrategy.CONCURRENT -> intentFlow.flatMapMerge { handler.handle(it) }
+            HandleStrategy.SEQUENTIAL -> intentFlow.flatMapConcat { handler.handle(it) }
             HandleStrategy.HYBRID -> intentFlow.hybrid().flattenMerge(concurrency = Int.MAX_VALUE)
         }
     }
@@ -85,9 +76,9 @@ internal class StrategyIntentTransformer<I : Mvi.Intent, S : Mvi.State, E : Mvi.
 
     private fun Flow<I>.handleByTag(tag: Any): Flow<Mvi.PartialChange<S, E>> {
         return if (tag === ConcurrentGroup) {
-            flatMapMerge { handleWithRetry(it) }
+            flatMapMerge { handler.handle(it) }
         } else {
-            flatMapConcat { handleWithRetry(it) }
+            flatMapConcat { handler.handle(it) }
         }
     }
 

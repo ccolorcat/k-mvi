@@ -15,6 +15,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -247,5 +248,24 @@ class MviCollectsTest {
 
         job.cancel()
         owner.moveTo(Lifecycle.State.DESTROYED)
+    }
+
+    @Test
+    fun `lifecycle-aware collectors reject the INITIALIZED state`() = runTest(mainDispatcher) {
+        val owner = TestLifecycleOwner()
+        val stateFlow = MutableStateFlow(TestState())
+        val intents = MutableSharedFlow<TestIntent>()
+
+        assertThrows(IllegalArgumentException::class.java) {
+            stateFlow.collectState(owner, Lifecycle.State.INITIALIZED) {
+                collectProperty(TestState::count) {}
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            stateFlow.collectProperty(TestState::count, owner, Lifecycle.State.INITIALIZED) {}
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            intents.dispatchWithLifecycle(owner, Lifecycle.State.INITIALIZED) {}
+        }
     }
 }
