@@ -25,27 +25,13 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
     private val handler: Flow<I>.(tag: Any) -> Flow<R>,
 ) {
     private val activeGroups = ConcurrentHashMap<Any, GroupChannel<I>>()
-    private var nextWarningThreshold = config.groupCountWarningThreshold
+    private val groupCountMonitor = GroupCountMonitor(config.groupCountWarningThreshold)
 
     fun handle(intentFlow: Flow<I>): Flow<Flow<R>> = flow {
         val emitGroup: suspend (Flow<R>) -> Unit = { emit(it) }
         var cause: Throwable? = null
         try {
-            intentFlow.collect { intent ->
-                val tag = tagSelector(intent)
-                val existingGroup = activeGroups[tag]
-                // Reopen if this is a new tag or the previous channel was torn down.
-                val group = if (existingGroup == null || existingGroup.isClosedForSend) {
-                    if (existingGroup != null) {
-                        removeStaleGroup(tag, existingGroup)
-                    }
-                    openGroup(tag, emitGroup)
-                } else {
-                    existingGroup
-                }
-
-                group.sendWithReopen(intent, tag, emitGroup)
-            }
+            intentFlow.collect { intent -> route(intent, emitGroup) }
         } catch (t: Throwable) {
             cause = t
             if (t !is CancellationException) {
@@ -54,10 +40,30 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             throw t
         } finally {
             // Propagate the upstream cause so inner flows terminate instead of completing silently.
-            val groups = activeGroups.values.toList()
-            activeGroups.clear()
-            groups.forEach { it.close(cause) }
+            closeAllGroups(cause)
         }
+    }
+
+    private suspend fun route(intent: I, emit: suspend (Flow<R>) -> Unit) {
+        val tag = tagSelector(intent)
+        val existingGroup = activeGroups[tag]
+        // Reopen if this is a new tag or the previous channel was torn down.
+        val group = if (existingGroup == null || existingGroup.isClosedForSend) {
+            if (existingGroup != null) {
+                removeStaleGroup(tag, existingGroup)
+            }
+            openGroup(tag, emit)
+        } else {
+            existingGroup
+        }
+
+        group.sendWithReopen(intent, tag, emit)
+    }
+
+    private fun closeAllGroups(cause: Throwable?) {
+        val groups = activeGroups.values.toList()
+        activeGroups.clear()
+        groups.forEach { it.close(cause) }
     }
 
     /**
@@ -79,44 +85,53 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         var retried = false
 
         while (true) {
-            // Try a non-blocking send first so a full channel can be diagnosed before suspending.
-            var accepted = false
-            var closeCause: Throwable? = null
-            val result = group.channel.trySend(intent)
-            when {
-                result.isSuccess -> accepted = true
-                result.isClosed -> closeCause = result.exceptionOrNull()
-                else -> {
-                    group.onFull()
-                    try {
-                        group.channel.send(intent)
-                        accepted = true
-                    } catch (t: Throwable) {
-                        closeCause = t
+            when (val outcome = group.attemptSend(intent)) {
+                SendOutcome.Accepted -> {
+                    // Keep this outside attemptSend: a monitoring/logging failure must not be
+                    // mistaken for a channel close and must never resend an already delivered intent.
+                    group.onBuffered()
+                    return
+                }
+
+                is SendOutcome.Closed -> {
+                    // Cancellation must win over a close cause when both race.
+                    currentCoroutineContext().ensureActive()
+                    val closeCause = outcome.cause
+                    if (closeCause != null && !closeCause.isRecoverableCloseCause()) throw closeCause
+                    if (retried) {
+                        throw IllegalStateException(
+                            "Group handler for tag ${tag.tagLabel} completed before accepting intent",
+                            closeCause,
+                        )
                     }
+                    retried = true
+                    removeStaleGroup(tag, group)
+                    group = openGroup(tag, emit)
                 }
             }
-
-            if (accepted) {
-                // Keep this outside the send try: a monitoring/logging failure must not be
-                // mistaken for a channel close and must never resend an already delivered intent.
-                group.onBuffered()
-                return
-            }
-
-            // Cancellation must win over a close cause when both race.
-            currentCoroutineContext().ensureActive()
-            if (closeCause != null && !closeCause.isRecoverableCloseCause()) throw closeCause
-            if (retried) {
-                throw IllegalStateException(
-                    "Group handler for tag ${tag.tagLabel} completed before accepting intent",
-                    closeCause,
-                )
-            }
-            retried = true
-            removeStaleGroup(tag, group)
-            group = openGroup(tag, emit)
         }
+    }
+
+    /**
+     * Tries a non-blocking send first so a full channel can be diagnosed before suspending.
+     */
+    private suspend fun GroupChannel<I>.attemptSend(intent: I): SendOutcome {
+        val result = channel.trySend(intent)
+        if (result.isSuccess) return SendOutcome.Accepted
+        if (result.isClosed) return SendOutcome.Closed(result.exceptionOrNull())
+
+        onFull()
+        return try {
+            channel.send(intent)
+            SendOutcome.Accepted
+        } catch (t: Throwable) {
+            SendOutcome.Closed(t)
+        }
+    }
+
+    private sealed interface SendOutcome {
+        data object Accepted : SendOutcome
+        data class Closed(val cause: Throwable?) : SendOutcome
     }
 
     /**
@@ -131,7 +146,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         val group = GroupChannel<I>(tag, config.groupChannelCapacity)
         activeGroups[tag] = group
         emit(buildGroupFlow(tag, group))
-        warnIfGroupCountHigh(tag)
+        groupCountMonitor.onGroupOpened(tag, activeGroups.size)
         return group
     }
 
@@ -143,17 +158,21 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             .catch { cause ->
                 // A handler cancellation that escaped while the collecting coroutine was active
                 // must survive merge operators; restore it for the group cleanup below.
-                val cancellation = when {
-                    cause is HandlerCancellationException -> cause.cancellation
-                    cause is CancellationException && currentCoroutineContext().isActive -> cause
-                    else -> throw cause
-                }
+                val cancellation = normalizeEscapedCancellation(cause)
                 handlerCancellation = cancellation
                 throw cancellation
             }
             .onCompletion { closeCause ->
                 finishGroup(tag, group, closeCause, handlerCancellation)
             }
+    }
+
+    private suspend fun normalizeEscapedCancellation(cause: Throwable): CancellationException {
+        return when {
+            cause is HandlerCancellationException -> cause.cancellation
+            cause is CancellationException && currentCoroutineContext().isActive -> cause
+            else -> throw cause
+        }
     }
 
     private fun finishGroup(
@@ -165,6 +184,16 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         // The group can no longer accept intents once its handler Flow completes.
         // Close or cancel before removal so a later lookup cannot observe an open,
         // consumerless channel. An already in-flight send may still race with completion.
+        closeFinishedGroup(group, closeCause)
+
+        // Remove only this exact registration so a concurrently opened replacement
+        // for the same tag is never removed.
+        if (!activeGroups.remove(tag, group)) return
+
+        logGroupRemoved(tag, resolveGroupRemoval(closeCause, handlerCancellation))
+    }
+
+    private fun closeFinishedGroup(group: GroupChannel<I>, closeCause: Throwable?) {
         if (closeCause == null || closeCause is CancellationException) {
             // close() does not abort a send that already suspended; cancel() does.
             group.cancel(closeCause as? CancellationException)
@@ -172,33 +201,48 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             // Non-cancellation failures cancel the routing coroutine, which aborts the send.
             group.close(closeCause)
         }
+    }
 
-        // Remove only this exact registration so a concurrently opened replacement
-        // for the same tag is never removed.
-        if (!activeGroups.remove(tag, group)) return
+    private fun resolveGroupRemoval(
+        closeCause: Throwable?,
+        handlerCancellation: CancellationException?,
+    ): GroupRemoval = when {
+        handlerCancellation != null -> GroupRemoval.HandlerCancelled(handlerCancellation)
+        closeCause == null -> GroupRemoval.Normal
+        closeCause is CancellationException -> GroupRemoval.ShutdownCancelled(closeCause)
+        else -> GroupRemoval.Failed(closeCause)
+    }
 
-        when {
-            handlerCancellation != null -> logger.w(TAG, handlerCancellation) {
+    private fun logGroupRemoved(tag: Any, removal: GroupRemoval) {
+        when (removal) {
+            is GroupRemoval.HandlerCancelled -> logger.w(TAG, removal.cause) {
                 "HYBRID group ${tag.tagLabel} was cancelled and removed: " +
-                    "cause=${handlerCancellation.diagnosticName}. Intents already accepted by " +
+                    "cause=${removal.cause.diagnosticName}. Intents already accepted by " +
                     "this group (in flight or buffered) are dropped without retry; an intent " +
                     "still waiting to be accepted may be retried once on the replacement group. " +
                     "Convert expected timeouts inside the handler, for example with withTimeoutOrNull."
             }
 
-            closeCause == null -> logger.d(TAG) {
+            GroupRemoval.Normal -> logger.d(TAG) {
                 "Group flow completed normally and was removed: ${tag.tagLabel}"
             }
 
-            closeCause is CancellationException -> logger.d(TAG) {
+            is GroupRemoval.ShutdownCancelled -> logger.d(TAG) {
                 "Group flow aborted during shutdown and was removed: " +
-                    "${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                    "${tag.tagLabel}, cause=${removal.cause.diagnosticName}"
             }
 
-            else -> logger.d(TAG) {
-                "Group flow failed and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+            is GroupRemoval.Failed -> logger.d(TAG) {
+                "Group flow failed and was removed: ${tag.tagLabel}, cause=${removal.cause.diagnosticName}"
             }
         }
+    }
+
+    private sealed interface GroupRemoval {
+        data class HandlerCancelled(val cause: CancellationException) : GroupRemoval
+        data object Normal : GroupRemoval
+        data class ShutdownCancelled(val cause: CancellationException) : GroupRemoval
+        data class Failed(val cause: Throwable) : GroupRemoval
     }
 
     private fun removeStaleGroup(tag: Any, group: GroupChannel<I>) {
@@ -208,13 +252,18 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             logger.w(TAG) { "Stale channel detected for group ${tag.tagLabel}, reopening." }
         }
     }
+}
 
-    private fun warnIfGroupCountHigh(tag: Any) {
+/**
+ * Emits doubling warnings as the active group count grows, until the threshold saturates.
+ */
+private class GroupCountMonitor(private var nextWarningThreshold: Int) {
+    fun onGroupOpened(tag: Any, activeCount: Int) {
         if (nextWarningThreshold == Int.MAX_VALUE) return
-        val count = activeGroups.size
-        if (count < nextWarningThreshold) return
+        if (activeCount < nextWarningThreshold) return
+
         logger.w(TAG) {
-            "groupHandle active groups reached $count " +
+            "groupHandle active groups reached $activeCount " +
                 "(threshold=$nextWarningThreshold, openedTag=${tag.tagLabel}). " +
                 "High-cardinality group tags keep channels active; use bucketed tags unless " +
                 "per-value ordering is required."

@@ -23,17 +23,16 @@ internal class HandlerCancellationException(
  * The chain is walked because coroutines may attach a recovery copy of the cancellation whose own
  * cause is the original cancellation.
  */
-internal fun CancellationException.nonCancellationCauseOrNull(): Throwable? {
-    var current: Throwable? = cause
-    while (current is CancellationException) {
-        current = current.cause
+internal tailrec fun CancellationException.nonCancellationCauseOrNull(): Throwable? {
+    val next = cause
+    return when (next) {
+        is CancellationException -> next.nonCancellationCauseOrNull()
+        else -> next
     }
-    return current
 }
 
 /**
  * Returns the wrapped cancellation when this throwable came from [HandlerCancellationException].
  */
-internal fun Throwable.unwrapHandlerCancellation(): Throwable {
-    return if (this is HandlerCancellationException) cancellation else this
-}
+internal fun Throwable.unwrapHandlerCancellation(): Throwable =
+    if (this is HandlerCancellationException) cancellation else this
