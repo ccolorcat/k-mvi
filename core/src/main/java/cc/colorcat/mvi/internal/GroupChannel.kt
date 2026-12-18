@@ -16,15 +16,12 @@ private val defaultBufferedChannelCapacity: Int =
 /**
  * Group channel plus an optional bounded-capacity monitor.
  *
- * A monitor is installed for [Channel.BUFFERED] (using the resolved default buffered capacity) and
- * for positive bounded capacities. [Channel.UNLIMITED], [Channel.RENDEZVOUS], [Channel.CONFLATED],
- * and non-positive capacities install no monitor, so [onBuffered], [onFull], and [onConsumed] are
- * no-ops.
+ * The monitor is installed for [Channel.BUFFERED] and positive bounded capacities; otherwise
+ * [onBuffered], [onFull], and [onConsumed] are no-ops.
  *
- * The channel is valid only while its consumer flow is active. When that flow completes the owner
- * must terminate it: [close] for graceful shutdown, or [cancel] when the handler flow has already
- * completed and a send suspended on this channel must be aborted. Intents buffered but not consumed
- * may be discarded either way.
+ * Valid only while its consumer flow is active. When that flow completes, the owner must terminate
+ * the channel: [close] for graceful shutdown, or [cancel] to abort a send already suspended on it.
+ * Buffered but unconsumed intents may be discarded either way.
  */
 internal class GroupChannel<I>(tag: Any, capacity: Int) {
     val channel = Channel<I>(capacity)
@@ -58,12 +55,9 @@ internal class GroupChannel<I>(tag: Any, capacity: Int) {
 /**
  * Best-effort fill monitor for a bounded group channel.
  *
- * The tracked depth is intentionally approximate: [onBuffered] and [onConsumed] can run in
- * different coroutines, so their atomic updates may interleave with a real receive. The tracked
- * depth can therefore transiently differ from the channel's actual buffer occupancy, including
- * briefly negative values. This affects only diagnostic timing and values, never routing or
- * backpressure; the only exception is a custom [cc.colorcat.mvi.Logger] that throws, whose
- * exception propagates to the routing coroutine.
+ * [onBuffered] and [onConsumed] may run in different coroutines, so the tracked depth is
+ * approximate and can briefly go negative. This affects only diagnostics, never routing or
+ * backpressure; a custom throwing [cc.colorcat.mvi.Logger] propagates to the routing coroutine.
  */
 private class CapacityMonitor(private val tag: Any, private val capacity: Int) {
     private val warnAt = capacity.percentageCeiling(GROUP_CAPACITY_WARNING_PERCENT)
@@ -99,15 +93,15 @@ private class CapacityMonitor(private val tag: Any, private val capacity: Int) {
     private fun warnNearFull(current: Int) {
         logger.w(TAG) {
             "HYBRID group ${tag.tagLabel} channel at $current/$capacity " +
-                "(>=${GROUP_CAPACITY_WARNING_PERCENT}%): handler slower than arrival; " +
-                "shared routing blocks when full. Throttle producers or increase groupChannelCapacity."
+                "(>=${GROUP_CAPACITY_WARNING_PERCENT}%): handler is slow; shared routing blocks when full. " +
+                "Throttle producers or increase groupChannelCapacity."
         }
     }
 
     private fun warnFull() {
         logger.w(TAG) {
             "HYBRID group ${tag.tagLabel} channel is FULL at trySend (capacity=$capacity). " +
-                "Routing may suspend; if so, ALL groups will be blocked until capacity frees up. " +
+                "Routing may suspend; ALL groups will be blocked until capacity frees up. " +
                 "Increase groupChannelCapacity or use Channel.UNLIMITED."
         }
     }

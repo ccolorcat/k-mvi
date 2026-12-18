@@ -16,8 +16,7 @@ import kotlinx.coroutines.isActive
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Owns one routing session for [groupHandle]: active group channels, per-tag handler flows,
- * diagnostics, and cleanup when routing ends.
+ * Owns active group channels, routing, diagnostics, and cleanup for one [groupHandle] session.
  */
 internal class HybridGroupRouter<I : Mvi.Intent, R>(
     private val config: HybridStrategyConfig,
@@ -39,7 +38,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             }
             throw t
         } finally {
-            // Propagate the upstream cause so inner flows terminate instead of completing silently.
+            // Propagate the cause so inner flows terminate instead of completing silently.
             closeAllGroups(cause)
         }
     }
@@ -67,14 +66,10 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
     }
 
     /**
-     * Sends [intent] to a group, reopening it once when the original channel closed recoverably
-     * (normal completion or cancellation). A send already suspended on the old channel is aborted
-     * by cancellation, so this path also covers a group that completes while routing is blocked on
-     * send.
-     *
-     * Non-recoverable close causes are propagated. When the replacement channel also closes
-     * recoverably before accepting the intent, the send fails with an [IllegalStateException]
-     * carrying the close cause, preventing an unbounded retry loop.
+     * Sends [intent] to a group, reopening once if its channel closed recoverably (normal completion
+     * or cancellation). A suspended send is aborted by cancel, so completion while routing is blocked
+     * is covered too. Non-recoverable causes propagate; if the replacement also closes before
+     * accepting, fails with [IllegalStateException] instead of retrying forever.
      */
     internal suspend fun GroupChannel<I>.sendWithReopen(
         intent: I,
@@ -87,14 +82,13 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         while (true) {
             when (val outcome = group.attemptSend(intent)) {
                 SendOutcome.Accepted -> {
-                    // Keep this outside attemptSend: a monitoring/logging failure must not be
-                    // mistaken for a channel close and must never resend an already delivered intent.
+                    // Keep outside attemptSend: a logging failure must not resend a delivered intent.
                     group.onBuffered()
                     return
                 }
 
                 is SendOutcome.Closed -> {
-                    // Cancellation must win over a close cause when both race.
+                    // Cancellation wins over a close cause when both race.
                     currentCoroutineContext().ensureActive()
                     val closeCause = outcome.cause
                     if (closeCause != null && !closeCause.isRecoverableCloseCause()) throw closeCause
@@ -113,7 +107,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
     }
 
     /**
-     * Tries a non-blocking send first so a full channel can be diagnosed before suspending.
+     * Tries a non-blocking send first so a full channel is diagnosed before suspending.
      */
     private suspend fun GroupChannel<I>.attemptSend(intent: I): SendOutcome {
         val result = channel.trySend(intent)
@@ -135,8 +129,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
     }
 
     /**
-     * Whether closing the group channel represents recoverable group completion rather than
-     * failure.
+     * Whether this close cause means recoverable group completion rather than failure.
      */
     private fun Throwable?.isRecoverableCloseCause(): Boolean {
         return this == null || this is CancellationException || this is ClosedSendChannelException
@@ -157,7 +150,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
 
         logger.w(TAG) {
             "groupHandle active groups reached $activeCount (threshold=$threshold, openedTag=${tag.tagLabel}). " +
-                "High-cardinality tags keep groups active; use bucketed tags unless per-value ordering is required."
+                "High-cardinality tags keep groups active; bucket them unless per-value ordering is required."
         }
         nextGroupWarningThreshold = if (threshold <= Int.MAX_VALUE / 2) {
             threshold * 2
@@ -172,8 +165,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             .onEach { group.onConsumed() }
             .handler(tag)
             .catch { cause ->
-                // A handler cancellation that escaped while the collecting coroutine was active
-                // must survive merge operators; restore it for the group cleanup below.
+                // Escaped handler cancellation must survive merge operators; restore it for cleanup.
                 val cancellation = when {
                     cause is HandlerCancellationException -> cause.cancellation
                     cause is CancellationException && currentCoroutineContext().isActive -> cause
@@ -193,19 +185,17 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         closeCause: Throwable?,
         handlerCancellation: CancellationException?,
     ) {
-        // The group can no longer accept intents once its handler Flow completes.
-        // Close or cancel before removal so a later lookup cannot observe an open,
-        // consumerless channel. An already in-flight send may still race with completion.
+        // Close or cancel before removal so no lookup observes an open, consumerless channel;
+        // an in-flight send may still race with completion.
         if (closeCause == null || closeCause is CancellationException) {
-            // close() does not abort a send that already suspended; cancel() does.
+            // cancel() aborts a suspended send; close() does not.
             group.cancel(closeCause as? CancellationException)
         } else {
-            // Non-cancellation failures cancel the routing coroutine, which aborts the send.
+            // Non-cancellation failures cancel routing, aborting a suspended send.
             group.close(closeCause)
         }
 
-        // Remove only this exact registration so a concurrently opened replacement
-        // for the same tag is never removed.
+        // Remove only this registration, never a concurrent replacement for the same tag.
         if (!activeGroups.remove(tag, group)) return
 
         when {
@@ -222,7 +212,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             }
 
             closeCause is CancellationException -> logger.d(TAG) {
-                "Group flow aborted on shutdown: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                "Group flow cancelled on shutdown: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
             }
 
             else -> logger.d(TAG) {
@@ -232,8 +222,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
     }
 
     private fun removeStaleGroup(tag: Any, group: GroupChannel<I>) {
-        // Completion cleanup may already have removed it. Only log when this routing path
-        // actually removed the stale registration.
+        // Completion cleanup may have removed it already; log only if this path removed it.
         if (activeGroups.remove(tag, group)) {
             logger.w(TAG) { "Stale group channel ${tag.tagLabel}; reopening." }
         }
