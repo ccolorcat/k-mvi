@@ -173,9 +173,9 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             .handler(group.tag)
             .catch { cause ->
                 // Escaped handler cancellation must survive merge operators; restore it for cleanup.
-                val cancellation = when {
-                    cause is HandlerCancellationException -> cause.cancellation
-                    cause is CancellationException && currentCoroutineContext().isActive -> cause
+                val cancellation = when (cause) {
+                    is HandlerCancellationException -> cause.cancellation
+                    is CancellationException if currentCoroutineContext().isActive -> cause
                     else -> throw cause
                 }
                 handlerCancellation = cancellation
@@ -193,9 +193,9 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
     ) {
         // Close or cancel before removal so no lookup observes an open, consumerless channel;
         // an in-flight send may still race with completion.
-        if (closeCause == null || closeCause is CancellationException) {
+        if (closeCause is CancellationException?) {
             // cancel() aborts a suspended send; close() does not.
-            group.cancel(closeCause as? CancellationException)
+            group.cancel(closeCause)
         } else {
             // Non-cancellation failures cancel routing, aborting a suspended send.
             group.close(closeCause)

@@ -1,6 +1,7 @@
 package cc.colorcat.mvi.internal
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -10,6 +11,7 @@ private const val GROUP_CAPACITY_WARNING_RESET_PERCENT = 50
 private const val PERCENT_BASE = 100
 
 // Read once, matching Channel.Factory; the system property should be configured at JVM startup.
+@OptIn(DelicateCoroutinesApi::class)
 private val defaultBufferedChannelCapacity: Int =
     resolveBufferedChannelCapacity(System.getProperty(Channel.DEFAULT_BUFFER_PROPERTY_NAME))
 
@@ -26,6 +28,8 @@ private val defaultBufferedChannelCapacity: Int =
 internal class GroupChannel<I>(val tag: Any, capacity: Int) {
     val channel = Channel<I>(capacity)
 
+    // Advisory fast path; a close racing with the check is handled by sendWithReopen.
+    @OptIn(DelicateCoroutinesApi::class)
     val isClosedForSend: Boolean
         get() = channel.isClosedForSend
 
