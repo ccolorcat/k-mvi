@@ -56,7 +56,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             existingGroup
         }
 
-        group.sendWithReopen(intent, tag, emit)
+        sendWithReopen(group, intent, tag, emit)
     }
 
     private fun closeAllGroups(cause: Throwable?) {
@@ -71,19 +71,15 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
      * is covered too. Non-recoverable causes propagate; if the replacement also closes before
      * accepting, fails with [IllegalStateException] instead of retrying forever.
      */
-    internal suspend fun GroupChannel<I>.sendWithReopen(
-        intent: I,
-        tag: Any,
-        emit: suspend (Flow<R>) -> Unit,
-    ) {
-        var group = this
-        var retried = false
+    internal suspend fun sendWithReopen(group: GroupChannel<I>, intent: I, tag: Any, emit: suspend (Flow<R>) -> Unit) {
+        var currentGroup = group
+        var reopened = false
 
         while (true) {
-            when (val outcome = group.attemptSend(intent)) {
+            when (val outcome = currentGroup.attemptSend(intent)) {
                 SendOutcome.Accepted -> {
                     // Keep outside attemptSend: a logging failure must not resend a delivered intent.
-                    group.onBuffered()
+                    currentGroup.onBuffered()
                     return
                 }
 
@@ -92,15 +88,15 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
                     currentCoroutineContext().ensureActive()
                     val closeCause = outcome.cause
                     if (closeCause != null && !closeCause.isRecoverableCloseCause()) throw closeCause
-                    if (retried) {
+                    if (reopened) {
                         throw IllegalStateException(
-                            "Group handler for tag ${tag.tagLabel} completed before accepting intent",
+                            "Group handler for tag ${tag.tagLabel} closed before accepting intent",
                             closeCause,
                         )
                     }
-                    retried = true
-                    removeStaleGroup(tag, group)
-                    group = openGroup(tag, emit)
+                    reopened = true
+                    removeStaleGroup(tag, currentGroup)
+                    currentGroup = openGroup(tag, emit)
                 }
             }
         }
@@ -108,6 +104,10 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
 
     /**
      * Tries a non-blocking send first so a full channel is diagnosed before suspending.
+     *
+     * Any failure from the suspending send, including cancellation, is converted into
+     * [SendOutcome.Closed]; callers must re-check coroutine cancellation (for example with
+     * `ensureActive()`) before treating a close as recoverable.
      */
     private suspend fun GroupChannel<I>.attemptSend(intent: I): SendOutcome {
         val result = channel.trySend(intent)
@@ -125,7 +125,9 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
 
     private sealed interface SendOutcome {
         data object Accepted : SendOutcome
-        data class Closed(val cause: Throwable?) : SendOutcome
+
+        /** [cause] is null when the channel closed without a cause. */
+        class Closed(val cause: Throwable?) : SendOutcome
     }
 
     /**

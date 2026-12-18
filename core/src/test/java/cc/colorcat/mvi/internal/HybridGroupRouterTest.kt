@@ -76,13 +76,12 @@ class HybridGroupRouterTest {
 
         val emitted = mutableListOf<Flow<Int>>()
         val router = router()
-        with(router) {
-            group.sendWithReopen(
-                intent = TestIntent("group", 2),
-                tag = "group",
-                emit = { emitted += it },
-            )
-        }
+        router.sendWithReopen(
+            group = group,
+            intent = TestIntent("group", 2),
+            tag = "group",
+            emit = { emitted += it },
+        )
 
         assertEquals(1, emitted.size)
         assertEquals(2, emitted.single().first())
@@ -94,14 +93,12 @@ class HybridGroupRouterTest {
         val closedGroup = GroupChannel<TestIntent>(tag, Channel.BUFFERED).apply { close(null) }
         val emitted = mutableListOf<Flow<Int>>()
         val router = router()
-
-        with(router) {
-            closedGroup.sendWithReopen(
-                intent = TestIntent(tag, 1),
-                tag = tag,
-                emit = { emitted += it },
-            )
-        }
+        router.sendWithReopen(
+            group = closedGroup,
+            intent = TestIntent(tag, 1),
+            tag = tag,
+            emit = { emitted += it },
+        )
 
         assertEquals(1, emitted.size)
         assertEquals(1, emitted.single().first())
@@ -115,17 +112,16 @@ class HybridGroupRouterTest {
 
         val thrown = assertThrows(IllegalStateException::class.java) {
             runBlocking {
-                with(router) {
-                    closedGroup.sendWithReopen(
-                        intent = TestIntent(tag, 1),
-                        tag = tag,
-                        emit = { it.toList() },
-                    )
-                }
+                router(handler = { emptyFlow() }).sendWithReopen(
+                    group = closedGroup,
+                    intent = TestIntent(tag, 1),
+                    tag = tag,
+                    emit = { it.toList() },
+                )
             }
         }
 
-        assertTrue(thrown.message.orEmpty().contains("completed before accepting intent"))
+        assertTrue(thrown.message.orEmpty().contains("closed before accepting intent"))
     }
 
     @Test
@@ -138,13 +134,12 @@ class HybridGroupRouterTest {
 
         val thrown = assertThrows(IllegalStateException::class.java) {
             runBlocking {
-                with(router) {
-                    group.sendWithReopen(
-                        intent = TestIntent("group", 1),
-                        tag = "group",
-                        emit = { emitted += it },
-                    )
-                }
+                router.sendWithReopen(
+                    group = group,
+                    intent = TestIntent("group", 1),
+                    tag = "group",
+                    emit = { emitted += it },
+                )
             }
         }
 
@@ -160,13 +155,12 @@ class HybridGroupRouterTest {
         val router = router()
 
         val sending = async {
-            with(router) {
-                group.sendWithReopen(
-                    intent = TestIntent("group", 1),
-                    tag = "group",
-                    emit = { emitted += it },
-                )
-            }
+            router.sendWithReopen(
+                group = group,
+                intent = TestIntent("group", 1),
+                tag = "group",
+                emit = { emitted += it },
+            )
         }
         yield()
         group.channel.cancel()
@@ -184,13 +178,12 @@ class HybridGroupRouterTest {
         val router = router()
 
         val sending = async {
-            with(router) {
-                group.sendWithReopen(
-                    intent = TestIntent("group", 1),
-                    tag = "group",
-                    emit = { emitted += it },
-                )
-            }
+            router.sendWithReopen(
+                group = group,
+                intent = TestIntent("group", 1),
+                tag = "group",
+                emit = { emitted += it },
+            )
         }
         yield()
         sending.cancel(CancellationException("routing cancelled"))
@@ -218,13 +211,12 @@ class HybridGroupRouterTest {
 
         val sending = async {
             runCatching {
-                with(router) {
-                    group.sendWithReopen(
-                        intent = TestIntent("group", 1),
-                        tag = "group",
-                        emit = { emitted += it },
-                    )
-                }
+                router.sendWithReopen(
+                    group = group,
+                    intent = TestIntent("group", 1),
+                    tag = "group",
+                    emit = { emitted += it },
+                )
             }
         }
         yield()
