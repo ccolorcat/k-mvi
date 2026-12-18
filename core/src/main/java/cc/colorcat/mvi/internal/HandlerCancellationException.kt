@@ -24,8 +24,7 @@ internal class HandlerCancellationException(
  * cause is the original cancellation.
  */
 internal tailrec fun CancellationException.nonCancellationCauseOrNull(): Throwable? {
-    val next = cause
-    return when (next) {
+    return when (val next = cause) {
         is CancellationException -> next.nonCancellationCauseOrNull()
         else -> next
     }
