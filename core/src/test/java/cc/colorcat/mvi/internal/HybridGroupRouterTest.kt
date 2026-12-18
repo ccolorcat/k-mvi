@@ -79,8 +79,7 @@ class HybridGroupRouterTest {
         router.sendWithReopen(
             group = group,
             intent = TestIntent("group", 2),
-            tag = "group",
-            emit = { emitted += it },
+            emitGroup = { emitted += it },
         )
 
         assertEquals(1, emitted.size)
@@ -96,8 +95,7 @@ class HybridGroupRouterTest {
         router.sendWithReopen(
             group = closedGroup,
             intent = TestIntent(tag, 1),
-            tag = tag,
-            emit = { emitted += it },
+            emitGroup = { emitted += it },
         )
 
         assertEquals(1, emitted.size)
@@ -112,11 +110,10 @@ class HybridGroupRouterTest {
 
         val thrown = assertThrows(IllegalStateException::class.java) {
             runBlocking {
-                router(handler = { emptyFlow() }).sendWithReopen(
+                router.sendWithReopen(
                     group = closedGroup,
                     intent = TestIntent(tag, 1),
-                    tag = tag,
-                    emit = { it.toList() },
+                    emitGroup = { it.toList() },
                 )
             }
         }
@@ -137,8 +134,7 @@ class HybridGroupRouterTest {
                 router.sendWithReopen(
                     group = group,
                     intent = TestIntent("group", 1),
-                    tag = "group",
-                    emit = { emitted += it },
+                    emitGroup = { emitted += it },
                 )
             }
         }
@@ -158,8 +154,7 @@ class HybridGroupRouterTest {
             router.sendWithReopen(
                 group = group,
                 intent = TestIntent("group", 1),
-                tag = "group",
-                emit = { emitted += it },
+                emitGroup = { emitted += it },
             )
         }
         yield()
@@ -181,8 +176,7 @@ class HybridGroupRouterTest {
             router.sendWithReopen(
                 group = group,
                 intent = TestIntent("group", 1),
-                tag = "group",
-                emit = { emitted += it },
+                emitGroup = { emitted += it },
             )
         }
         yield()
@@ -214,8 +208,7 @@ class HybridGroupRouterTest {
                 router.sendWithReopen(
                     group = group,
                     intent = TestIntent("group", 1),
-                    tag = "group",
-                    emit = { emitted += it },
+                    emitGroup = { emitted += it },
                 )
             }
         }

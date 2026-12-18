@@ -43,20 +43,20 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         }
     }
 
-    private suspend fun route(intent: I, emit: suspend (Flow<R>) -> Unit) {
+    private suspend fun route(intent: I, emitGroup: suspend (Flow<R>) -> Unit) {
         val tag = tagSelector(intent)
         val existingGroup = activeGroups[tag]
         // Reopen if this is a new tag or the previous channel was torn down.
         val group = if (existingGroup == null || existingGroup.isClosedForSend) {
             if (existingGroup != null) {
-                removeStaleGroup(tag, existingGroup)
+                removeStaleGroup(existingGroup)
             }
-            openGroup(tag, emit)
+            openGroup(tag, emitGroup)
         } else {
             existingGroup
         }
 
-        sendWithReopen(group, intent, tag, emit)
+        sendWithReopen(group, intent, emitGroup)
     }
 
     private fun closeAllGroups(cause: Throwable?) {
@@ -71,7 +71,12 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
      * is covered too. Non-recoverable causes propagate; if the replacement also closes before
      * accepting, fails with [IllegalStateException] instead of retrying forever.
      */
-    internal suspend fun sendWithReopen(group: GroupChannel<I>, intent: I, tag: Any, emit: suspend (Flow<R>) -> Unit) {
+    internal suspend fun sendWithReopen(
+        group: GroupChannel<I>,
+        intent: I,
+        emitGroup: suspend (Flow<R>) -> Unit,
+    ) {
+        val tag = group.tag
         var currentGroup = group
         var reopened = false
 
@@ -95,8 +100,8 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
                         )
                     }
                     reopened = true
-                    removeStaleGroup(tag, currentGroup)
-                    currentGroup = openGroup(tag, emit)
+                    removeStaleGroup(currentGroup)
+                    currentGroup = openGroup(tag, emitGroup)
                 }
             }
         }
@@ -137,15 +142,15 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         return this == null || this is CancellationException || this is ClosedSendChannelException
     }
 
-    private suspend fun openGroup(tag: Any, emit: suspend (Flow<R>) -> Unit): GroupChannel<I> {
+    private suspend fun openGroup(tag: Any, emitGroup: suspend (Flow<R>) -> Unit): GroupChannel<I> {
         val group = GroupChannel<I>(tag, config.groupChannelCapacity)
         activeGroups[tag] = group
-        emit(buildGroupFlow(tag, group))
-        onGroupOpened(tag)
+        emitGroup(buildGroupFlow(group))
+        warnIfGroupCountHigh(tag)
         return group
     }
 
-    private fun onGroupOpened(tag: Any) {
+    private fun warnIfGroupCountHigh(tag: Any) {
         val threshold = nextGroupWarningThreshold
         val activeCount = activeGroups.size
         if (threshold == Int.MAX_VALUE || activeCount < threshold) return
@@ -161,11 +166,11 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         }
     }
 
-    private fun buildGroupFlow(tag: Any, group: GroupChannel<I>): Flow<R> {
+    private fun buildGroupFlow(group: GroupChannel<I>): Flow<R> {
         var handlerCancellation: CancellationException? = null
         return group.channel.consumeAsFlow()
             .onEach { group.onConsumed() }
-            .handler(tag)
+            .handler(group.tag)
             .catch { cause ->
                 // Escaped handler cancellation must survive merge operators; restore it for cleanup.
                 val cancellation = when {
@@ -177,12 +182,11 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
                 throw cancellation
             }
             .onCompletion { closeCause ->
-                finishGroup(tag, group, closeCause, handlerCancellation)
+                finishGroup(group, closeCause, handlerCancellation)
             }
     }
 
     private fun finishGroup(
-        tag: Any,
         group: GroupChannel<I>,
         closeCause: Throwable?,
         handlerCancellation: CancellationException?,
@@ -198,11 +202,11 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         }
 
         // Remove only this registration, never a concurrent replacement for the same tag.
-        if (!activeGroups.remove(tag, group)) return
+        if (!activeGroups.remove(group.tag, group)) return
 
         when {
             handlerCancellation != null -> logger.w(TAG, handlerCancellation) {
-                "HYBRID group ${tag.tagLabel} was cancelled and removed: " +
+                "HYBRID group ${group.tag.tagLabel} was cancelled and removed: " +
                     "cause=${handlerCancellation.diagnosticName}. " +
                     "Accepted intents (in flight or buffered) are dropped without retry; " +
                     "an unaccepted intent may be retried once on the replacement group. " +
@@ -210,23 +214,23 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             }
 
             closeCause == null -> logger.d(TAG) {
-                "Group flow completed normally and removed: ${tag.tagLabel}"
+                "Group flow completed normally and removed: ${group.tag.tagLabel}"
             }
 
             closeCause is CancellationException -> logger.d(TAG) {
-                "Group flow cancelled on shutdown: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                "Group flow cancelled on shutdown: ${group.tag.tagLabel}, cause=${closeCause.diagnosticName}"
             }
 
             else -> logger.d(TAG) {
-                "Group flow failed and removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                "Group flow failed and removed: ${group.tag.tagLabel}, cause=${closeCause.diagnosticName}"
             }
         }
     }
 
-    private fun removeStaleGroup(tag: Any, group: GroupChannel<I>) {
+    private fun removeStaleGroup(group: GroupChannel<I>) {
         // Completion cleanup may have removed it already; log only if this path removed it.
-        if (activeGroups.remove(tag, group)) {
-            logger.w(TAG) { "Stale group channel ${tag.tagLabel}; reopening." }
+        if (activeGroups.remove(group.tag, group)) {
+            logger.w(TAG) { "Stale group channel ${group.tag.tagLabel}; reopening." }
         }
     }
 }

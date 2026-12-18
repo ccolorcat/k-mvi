@@ -23,7 +23,7 @@ private val defaultBufferedChannelCapacity: Int =
  * the channel: [close] for graceful shutdown, or [cancel] to abort a send already suspended on it.
  * Buffered but unconsumed intents may be discarded either way.
  */
-internal class GroupChannel<I>(tag: Any, capacity: Int) {
+internal class GroupChannel<I>(val tag: Any, capacity: Int) {
     val channel = Channel<I>(capacity)
 
     val isClosedForSend: Boolean
