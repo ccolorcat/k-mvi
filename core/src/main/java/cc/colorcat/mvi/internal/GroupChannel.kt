@@ -32,7 +32,11 @@ internal class GroupChannel<I>(tag: Any, capacity: Int) {
     val isClosedForSend: Boolean
         get() = channel.isClosedForSend
 
-    private val capacityMonitor = createCapacityMonitor(tag, capacity)
+    private val capacityMonitor = when (capacity) {
+        Channel.BUFFERED -> CapacityMonitor(tag, defaultBufferedChannelCapacity)
+        in 1 until Channel.UNLIMITED -> CapacityMonitor(tag, capacity)
+        else -> null
+    }
 
     fun onBuffered() = capacityMonitor?.onBuffered()
 
@@ -49,12 +53,6 @@ internal class GroupChannel<I>(tag: Any, capacity: Int) {
      * Cancels the channel and aborts sends that already suspended on it.
      */
     fun cancel(cause: CancellationException?) = channel.cancel(cause)
-}
-
-private fun createCapacityMonitor(tag: Any, capacity: Int): CapacityMonitor? = when (capacity) {
-    Channel.BUFFERED -> CapacityMonitor(tag, defaultBufferedChannelCapacity)
-    in 1 until Channel.UNLIMITED -> CapacityMonitor(tag, capacity)
-    else -> null
 }
 
 /**

@@ -25,7 +25,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
     private val handler: Flow<I>.(tag: Any) -> Flow<R>,
 ) {
     private val activeGroups = ConcurrentHashMap<Any, GroupChannel<I>>()
-    private val groupCountMonitor = GroupCountMonitor(config.groupCountWarningThreshold)
+    private var nextGroupWarningThreshold = config.groupCountWarningThreshold
 
     fun handle(intentFlow: Flow<I>): Flow<Flow<R>> = flow {
         val emitGroup: suspend (Flow<R>) -> Unit = { emit(it) }
@@ -146,8 +146,24 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         val group = GroupChannel<I>(tag, config.groupChannelCapacity)
         activeGroups[tag] = group
         emit(buildGroupFlow(tag, group))
-        groupCountMonitor.onGroupOpened(tag, activeGroups.size)
+        onGroupOpened(tag)
         return group
+    }
+
+    private fun onGroupOpened(tag: Any) {
+        val threshold = nextGroupWarningThreshold
+        val activeCount = activeGroups.size
+        if (threshold == Int.MAX_VALUE || activeCount < threshold) return
+
+        logger.w(TAG) {
+            "groupHandle active groups reached $activeCount (threshold=$threshold, openedTag=${tag.tagLabel}). " +
+                "High-cardinality group tags keep channels active; use bucketed tags unless per-value ordering is required."
+        }
+        nextGroupWarningThreshold = if (threshold <= Int.MAX_VALUE / 2) {
+            threshold * 2
+        } else {
+            Int.MAX_VALUE
+        }
     }
 
     private fun buildGroupFlow(tag: Any, group: GroupChannel<I>): Flow<R> {
@@ -158,21 +174,17 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             .catch { cause ->
                 // A handler cancellation that escaped while the collecting coroutine was active
                 // must survive merge operators; restore it for the group cleanup below.
-                val cancellation = normalizeEscapedCancellation(cause)
+                val cancellation = when {
+                    cause is HandlerCancellationException -> cause.cancellation
+                    cause is CancellationException && currentCoroutineContext().isActive -> cause
+                    else -> throw cause
+                }
                 handlerCancellation = cancellation
                 throw cancellation
             }
             .onCompletion { closeCause ->
                 finishGroup(tag, group, closeCause, handlerCancellation)
             }
-    }
-
-    private suspend fun normalizeEscapedCancellation(cause: Throwable): CancellationException {
-        return when {
-            cause is HandlerCancellationException -> cause.cancellation
-            cause is CancellationException && currentCoroutineContext().isActive -> cause
-            else -> throw cause
-        }
     }
 
     private fun finishGroup(
@@ -184,16 +196,6 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         // The group can no longer accept intents once its handler Flow completes.
         // Close or cancel before removal so a later lookup cannot observe an open,
         // consumerless channel. An already in-flight send may still race with completion.
-        closeFinishedGroup(group, closeCause)
-
-        // Remove only this exact registration so a concurrently opened replacement
-        // for the same tag is never removed.
-        if (!activeGroups.remove(tag, group)) return
-
-        logGroupRemoved(tag, resolveGroupRemoval(closeCause, handlerCancellation))
-    }
-
-    private fun closeFinishedGroup(group: GroupChannel<I>, closeCause: Throwable?) {
         if (closeCause == null || closeCause is CancellationException) {
             // close() does not abort a send that already suspended; cancel() does.
             group.cancel(closeCause as? CancellationException)
@@ -201,48 +203,33 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
             // Non-cancellation failures cancel the routing coroutine, which aborts the send.
             group.close(closeCause)
         }
-    }
 
-    private fun resolveGroupRemoval(
-        closeCause: Throwable?,
-        handlerCancellation: CancellationException?,
-    ): GroupRemoval = when {
-        handlerCancellation != null -> GroupRemoval.HandlerCancelled(handlerCancellation)
-        closeCause == null -> GroupRemoval.Normal
-        closeCause is CancellationException -> GroupRemoval.ShutdownCancelled(closeCause)
-        else -> GroupRemoval.Failed(closeCause)
-    }
+        // Remove only this exact registration so a concurrently opened replacement
+        // for the same tag is never removed.
+        if (!activeGroups.remove(tag, group)) return
 
-    private fun logGroupRemoved(tag: Any, removal: GroupRemoval) {
-        when (removal) {
-            is GroupRemoval.HandlerCancelled -> logger.w(TAG, removal.cause) {
+        when {
+            handlerCancellation != null -> logger.w(TAG, handlerCancellation) {
                 "HYBRID group ${tag.tagLabel} was cancelled and removed: " +
-                    "cause=${removal.cause.diagnosticName}. Intents already accepted by " +
+                    "cause=${handlerCancellation.diagnosticName}. Intents already accepted by " +
                     "this group (in flight or buffered) are dropped without retry; an intent " +
                     "still waiting to be accepted may be retried once on the replacement group. " +
                     "Convert expected timeouts inside the handler, for example with withTimeoutOrNull."
             }
 
-            GroupRemoval.Normal -> logger.d(TAG) {
+            closeCause == null -> logger.d(TAG) {
                 "Group flow completed normally and was removed: ${tag.tagLabel}"
             }
 
-            is GroupRemoval.ShutdownCancelled -> logger.d(TAG) {
+            closeCause is CancellationException -> logger.d(TAG) {
                 "Group flow aborted during shutdown and was removed: " +
-                    "${tag.tagLabel}, cause=${removal.cause.diagnosticName}"
+                    "${tag.tagLabel}, cause=${closeCause.diagnosticName}"
             }
 
-            is GroupRemoval.Failed -> logger.d(TAG) {
-                "Group flow failed and was removed: ${tag.tagLabel}, cause=${removal.cause.diagnosticName}"
+            else -> logger.d(TAG) {
+                "Group flow failed and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
             }
         }
-    }
-
-    private sealed interface GroupRemoval {
-        data class HandlerCancelled(val cause: CancellationException) : GroupRemoval
-        data object Normal : GroupRemoval
-        data class ShutdownCancelled(val cause: CancellationException) : GroupRemoval
-        data class Failed(val cause: Throwable) : GroupRemoval
     }
 
     private fun removeStaleGroup(tag: Any, group: GroupChannel<I>) {
@@ -250,28 +237,6 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         // actually removed the stale registration.
         if (activeGroups.remove(tag, group)) {
             logger.w(TAG) { "Stale channel detected for group ${tag.tagLabel}, reopening." }
-        }
-    }
-}
-
-/**
- * Emits doubling warnings as the active group count grows, until the threshold saturates.
- */
-private class GroupCountMonitor(private var nextWarningThreshold: Int) {
-    fun onGroupOpened(tag: Any, activeCount: Int) {
-        if (nextWarningThreshold == Int.MAX_VALUE) return
-        if (activeCount < nextWarningThreshold) return
-
-        logger.w(TAG) {
-            "groupHandle active groups reached $activeCount " +
-                "(threshold=$nextWarningThreshold, openedTag=${tag.tagLabel}). " +
-                "High-cardinality group tags keep channels active; use bucketed tags unless " +
-                "per-value ordering is required."
-        }
-        nextWarningThreshold = if (nextWarningThreshold <= Int.MAX_VALUE / 2) {
-            nextWarningThreshold * 2
-        } else {
-            Int.MAX_VALUE
         }
     }
 }
