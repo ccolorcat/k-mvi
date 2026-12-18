@@ -99,17 +99,15 @@ private class CapacityMonitor(private val tag: Any, private val capacity: Int) {
     private fun warnNearFull(current: Int) {
         logger.w(TAG) {
             "HYBRID group ${tag.tagLabel} channel at $current/$capacity " +
-                "(>=${GROUP_CAPACITY_WARNING_PERCENT}%). " +
-                "Handler is slower than intent arrival; the shared router will block " +
-                "when this channel fills. Throttle producers, review grouping, " +
-                "or increase groupChannelCapacity."
+                "(>=${GROUP_CAPACITY_WARNING_PERCENT}%): handler slower than arrival; " +
+                "shared routing blocks when full. Throttle producers or increase groupChannelCapacity."
         }
     }
 
     private fun warnFull() {
         logger.w(TAG) {
             "HYBRID group ${tag.tagLabel} channel is FULL at trySend (capacity=$capacity). " +
-                "Routing may suspend; if it does, ALL groups will be blocked until capacity becomes available. " +
+                "Routing may suspend; if so, ALL groups will be blocked until capacity frees up. " +
                 "Increase groupChannelCapacity or use Channel.UNLIMITED."
         }
     }

@@ -157,7 +157,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
 
         logger.w(TAG) {
             "groupHandle active groups reached $activeCount (threshold=$threshold, openedTag=${tag.tagLabel}). " +
-                "High-cardinality group tags keep channels active; use bucketed tags unless per-value ordering is required."
+                "High-cardinality tags keep groups active; use bucketed tags unless per-value ordering is required."
         }
         nextGroupWarningThreshold = if (threshold <= Int.MAX_VALUE / 2) {
             threshold * 2
@@ -211,23 +211,22 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         when {
             handlerCancellation != null -> logger.w(TAG, handlerCancellation) {
                 "HYBRID group ${tag.tagLabel} was cancelled and removed: " +
-                    "cause=${handlerCancellation.diagnosticName}. Intents already accepted by " +
-                    "this group (in flight or buffered) are dropped without retry; an intent " +
-                    "still waiting to be accepted may be retried once on the replacement group. " +
-                    "Convert expected timeouts inside the handler, for example with withTimeoutOrNull."
+                    "cause=${handlerCancellation.diagnosticName}. " +
+                    "Accepted intents (in flight or buffered) are dropped without retry; " +
+                    "an unaccepted intent may be retried once on the replacement group. " +
+                    "Use withTimeoutOrNull for expected handler timeouts."
             }
 
             closeCause == null -> logger.d(TAG) {
-                "Group flow completed normally and was removed: ${tag.tagLabel}"
+                "Group flow completed normally and removed: ${tag.tagLabel}"
             }
 
             closeCause is CancellationException -> logger.d(TAG) {
-                "Group flow aborted during shutdown and was removed: " +
-                    "${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                "Group flow aborted on shutdown: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
             }
 
             else -> logger.d(TAG) {
-                "Group flow failed and was removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
+                "Group flow failed and removed: ${tag.tagLabel}, cause=${closeCause.diagnosticName}"
             }
         }
     }
@@ -236,7 +235,7 @@ internal class HybridGroupRouter<I : Mvi.Intent, R>(
         // Completion cleanup may already have removed it. Only log when this routing path
         // actually removed the stale registration.
         if (activeGroups.remove(tag, group)) {
-            logger.w(TAG) { "Stale channel detected for group ${tag.tagLabel}, reopening." }
+            logger.w(TAG) { "Stale group channel ${tag.tagLabel}; reopening." }
         }
     }
 }
