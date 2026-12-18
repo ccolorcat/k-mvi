@@ -6,10 +6,24 @@
 - Mixed Chinese/English → default to Simplified Chinese.
 - Code, commands, config keys, API names, and error messages kept verbatim.
 
+## Change Management Rules
+
+### 1. Compatibility Constraints
+
+- The library is **not yet publicly released**, so backward compatibility does not need to be over-constrained — public APIs, signatures, and default values may be adjusted freely.
+- However, when **existing functionality or logic changes** (including but not limited to: behavioral semantics, public API signatures, default values, exception-handling strategy, buffer/capacity policy), the final response must **explicitly state**: what changed, why it changed, and the impact on existing consumers (including the `app` sample).
+- If a change breaks the expectations of the `app` sample or existing tests, update the sample and tests accordingly instead of leaving them failing.
+
+### 2. Large Changes Require a Plan First
+
+- For substantial changes such as **code refactoring or new feature development**, first present a **change plan** (goal, files involved, key design trade-offs, impact surface, and risks), and **execute the code modifications only after the user explicitly agrees**.
+- Minor edits (typo fixes, comments, adding tests, behavior-preserving local cleanup) may be applied directly.
+- The planning phase is research and design only — **do not write to code files before approval**.
+
 ## Project Overview
 
 K-MVI is a lightweight, type-safe Android MVI library built on Kotlin Coroutines and Flow.
-Artifact: `cc.colorcat.mvi:core`, published to GitHub Packages and Maven Central.
+Artifact: `cc.colorcat.mvi:core` (publishing pipeline ready: GitHub Packages + Maven Central; **not yet publicly released**).
 Two modules: `core` (library) and `app` (XML/ViewBinding sample app with Navigation Component).
 
 ---
